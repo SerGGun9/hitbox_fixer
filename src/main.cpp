@@ -12,6 +12,8 @@ cvar_t* sv_unlagpush;
 cvar_t hf_hitbox_fix = { "hbf_enabled", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t hf_debug = { "hbf_debug", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_debug;
+cvar_t hf_gait_clientframes = { "hbf_gait_clientframes", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
+cvar_t* phf_gait_clientframes;
 cvar_t* phf_hitbox_fix;
 
 
@@ -128,6 +130,15 @@ public:
   player_anim_params_s processed_params[32];
   float lastTimeReceived{};
   uint32_t last_proccesed_seq = 0;
+
+  // durations of the client frames (seconds, oldest first) the host sent in its latest packet
+  static inline constexpr size_t k_MaxClientFrames = 96;
+  float client_frames[k_MaxClientFrames]{};
+  size_t client_frame_count = 0;
+  uint32_t client_frames_packet = 0; // bumped with every packet, 0 = no frames recorded yet
+  uint32_t gait_packet[32]{}; // per player: packet whose frames already drove its gait
+  float gait_prev_yaw[32]{}; // per player: yaw at the end of the previous gait update
+  bool gait_prev_yaw_valid[32]{};
   void add_history(int id, uint32_t out_seq, entity_state_t* state)
   {
     player_ent_hist_params_s params;
@@ -272,6 +283,62 @@ public:
 
 };
 AnimProcessor PlayerAnimProcessor[32];
+
+// client frames that drive the gait of one player while its anim params are updated (hbf_gait_clientframes)
+struct gait_frames_s
+{
+  const float* frames;
+  size_t count;
+  float prev_yaw;
+  bool has_prev_yaw;
+  mstudioseqdesc_t* seqdesc; // gait sequence, set by StudioProcessGait
+};
+gait_frames_s* g_gait_frames = nullptr;
+
+// remembers how long each client frame of this packet lasted: every usercmd is one client frame
+void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup, int numcmds)
+{
+  if (host_id < 0 || host_id >= 32)
+    return;
+
+  auto host_client = api->GetClient(host_id);
+
+  if (!host_client || host_client->fakeclient)
+    return;
+
+  auto& processor = PlayerAnimProcessor[host_id];
+  processor.client_frame_count = 0;
+
+  auto add = [&processor](unsigned char msec)
+  {
+    if (processor.client_frame_count < AnimProcessor::k_MaxClientFrames)
+      processor.client_frames[processor.client_frame_count++] = msec * 0.001f;
+  };
+
+  // same order the engine runs them in (SV_ParseMove): lost commands first, then the new ones
+  if (dropped < 24)
+  {
+    int lost = dropped;
+
+    for (; lost > numbackup; lost--)
+      add(host_client->lastcmd.msec);
+
+    for (; lost > 0; lost--)
+      add(cmds[numcmds + lost - 1].msec);
+  }
+
+  for (int i = numcmds - 1; i >= 0; i--)
+    add(cmds[i].msec);
+
+  if (!++processor.client_frames_packet)
+    processor.client_frames_packet = 1;
+}
+
+void SV_EstablishTimeBase_Hook(IRehldsHook_SV_EstablishTimeBase* chain, IGameClient* game_client, usercmd_s* cmds, int dropped, int numbackup, int numcmds)
+{
+  RecordClientFrames(game_client->GetId(), cmds, dropped, numbackup, numcmds);
+  chain->callNext(game_client, cmds, dropped, numbackup, numcmds);
+}
 subhook_t Server_GetBlendingInterfaceHook{};
 
 subhook_t GetProcAddressHook{};
@@ -407,9 +474,36 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     auto client_id = state->number - 1;
 
 
-    PlayerAnimProcessor[host_id].process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, dt, PlayerAnimProcessor[host_id].processed_params[client_id]);
-    UpdateClientAnimParams(client_id, host_id, PlayerAnimProcessor[host_id].processed_params[client_id], dt);
-    player_params[client_id] = PlayerAnimProcessor[host_id].processed_params[client_id];
+    auto& processor = PlayerAnimProcessor[host_id];
+    auto& params = processor.processed_params[client_id];
+
+    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, dt, params);
+
+    // the client turns the legs once per rendered frame: replay the frames of this packet, once per player
+    gait_frames_s gait{};
+
+    if (phf_gait_clientframes->value && processor.client_frames_packet)
+    {
+      if (processor.gait_packet[client_id] != processor.client_frames_packet)
+      {
+        // the yaw is turned smoothly across the frames only if the previous packet showed this player too
+        gait.prev_yaw = processor.gait_prev_yaw[client_id];
+        gait.has_prev_yaw = processor.gait_prev_yaw_valid[client_id] && processor.gait_packet[client_id] + 1 == processor.client_frames_packet;
+        gait.frames = processor.client_frames;
+        gait.count = processor.client_frame_count;
+        processor.gait_packet[client_id] = processor.client_frames_packet;
+      }
+      g_gait_frames = &gait;
+    }
+    UpdateClientAnimParams(client_id, host_id, params, dt);
+    g_gait_frames = nullptr;
+
+    if (gait.count)
+    {
+      processor.gait_prev_yaw[client_id] = params.angles[1];
+      processor.gait_prev_yaw_valid[client_id] = true;
+    }
+    player_params[client_id] = params;
 
 
   }
@@ -419,45 +513,28 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 }
 
 
-void StudioEstimateGait(player_anim_params_s& params)
+// one gait estimation step: the client renderer runs it once per frame, returns the movement of the step
+float GaitStep(player_anim_params_s& params, const Vector& origin, float yaw, float dt)
 {
-  float dt;
-  Vector est_velocity;
+  Vector est_velocity = origin - params.m_prevgaitorigin;
+  params.m_prevgaitorigin = origin;
 
-  dt = params.m_clTime - params.m_clOldTime;
+  float movement = est_velocity.Length();
 
-  //dt = 0.01;
-  if (dt < 0)
-    dt = 0;
-
-  else if (dt > 1.0)
-    dt = 1;
-
-  if (dt == 0)
+  if (dt <= 0 || movement / dt < 5)
   {
-    params.m_flGaitMovement = 0;
-    return;
-  }
-
-  est_velocity = params.origin - params.m_prevgaitorigin;
-  params.m_prevgaitorigin = params.origin;
-
-  params.m_flGaitMovement = est_velocity.Length();
-
-  if (dt <= 0 || params.m_flGaitMovement / dt < 5)
-  {
-    params.m_flGaitMovement = 0;
+    movement = 0;
 
     est_velocity.x = 0;
     est_velocity.y = 0;
   }
 
-  double flYaw = params.angles[1] - params.gaityaw;
+  double flYaw = yaw - params.gaityaw;
 
 
   if (params.sequence > 100) {
     params.gaityaw += flYaw;
-    return;
+    return movement;
   }
   if (!est_velocity.x && !est_velocity.y)
   {  
@@ -493,18 +570,141 @@ void StudioEstimateGait(player_anim_params_s& params)
 
     params.gaityaw += flYawDiff;
     params.gaityaw = params.gaityaw - (int)(params.gaityaw / 360) * 360;
-    params.m_flGaitMovement = 0;
+    return 0;
   }
-  else
+
+  params.gaityaw = (atan2(est_velocity.y, est_velocity.x) * (180 / M_PI));
+
+  if (params.gaityaw > 180)
+    params.gaityaw = 180;
+
+  if (params.gaityaw < -180)
+    params.gaityaw = -180;
+
+  return movement;
+}
+
+// walking backwards: the legs face the other way and the gait plays in reverse
+void GaitReverse(player_anim_params_s& params, float yaw, float& movement)
+{
+  if (!movement)
+    return;
+
+  float flYaw = fmod(yaw - params.gaityaw, 360.0f);
+
+  if (flYaw < -180)
+    flYaw += 360;
+
+  else if (flYaw > 180)
+    flYaw -= 360;
+
+  const float maxyaw = 120.0;
+
+  if (flYaw > maxyaw)
   {
-    params.gaityaw = (atan2(est_velocity.y, est_velocity.x) * (180 / M_PI));
-
-    if (params.gaityaw > 180)
-      params.gaityaw = 180;
-
-    if (params.gaityaw < -180)
-      params.gaityaw = -180;
+    params.gaityaw -= 180;
+    movement = -movement;
   }
+  else if (flYaw < -maxyaw)
+  {
+    params.gaityaw += 180;
+    movement = -movement;
+  }
+}
+
+void GaitAdvanceFrame(player_anim_params_s& params, mstudioseqdesc_t* pseqdesc, float movement, float dt)
+{
+  // calc gait frame
+  if (pseqdesc->linearmovement.x > 0.0f)
+    params.gaitframe += (movement / pseqdesc->linearmovement.x) * pseqdesc->numframes;
+  else
+    params.gaitframe += params.framerate * pseqdesc->fps * dt;
+
+  // do modulo
+  params.gaitframe -= int(params.gaitframe / pseqdesc->numframes) * pseqdesc->numframes;
+
+  if (params.gaitframe < 0)
+    params.gaitframe += pseqdesc->numframes;
+}
+
+// the gait as the client saw it: one step per client frame of the host, origin and yaw moved evenly across them
+void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_frames_s& gait)
+{
+  float total = 0;
+
+  for (size_t i = 0; i < gait.count; i++)
+    total += clamp<float>(gait.frames[i], 0.0f, 1.0f);
+
+  // no new client frames for this player: nothing was rendered, nothing changes
+  if (total <= 0)
+  {
+    params.m_flGaitMovement = 0;
+    return;
+  }
+  const Vector start = params.m_prevgaitorigin;
+  const Vector delta = params.origin - start;
+  const float end_yaw = params.angles[1];
+  float yaw_delta = 0;
+
+  if (gait.has_prev_yaw)
+  {
+    yaw_delta = fmod(end_yaw - gait.prev_yaw, 360.0f);
+
+    if (yaw_delta < -180)
+      yaw_delta += 360;
+
+    else if (yaw_delta > 180)
+      yaw_delta -= 360;
+  }
+  const float start_yaw = end_yaw - yaw_delta;
+  float elapsed = 0;
+  float movement = 0;
+
+  for (size_t i = 0; i < gait.count; i++)
+  {
+    const float dt = clamp<float>(gait.frames[i], 0.0f, 1.0f);
+
+    if (dt <= 0)
+      continue;
+
+    elapsed += dt;
+
+    const float frac = elapsed / total;
+    const float yaw = start_yaw + yaw_delta * frac;
+
+    movement = GaitStep(params, start + delta * frac, yaw, dt);
+    GaitReverse(params, yaw, movement);
+
+    if (gait.seqdesc)
+      GaitAdvanceFrame(params, gait.seqdesc, movement, dt);
+  }
+  params.m_flGaitMovement = movement; // the client keeps the movement of its last frame
+}
+
+void StudioEstimateGait(player_anim_params_s& params)
+{
+  if (g_gait_frames)
+  {
+    StudioEstimateGaitClientFrames(params, *g_gait_frames);
+    return;
+  }
+  float dt;
+
+  dt = params.m_clTime - params.m_clOldTime;
+
+  //dt = 0.01;
+  if (dt < 0)
+    dt = 0;
+
+  else if (dt > 1.0)
+    dt = 1;
+
+  if (dt == 0)
+  {
+    params.m_flGaitMovement = 0;
+    return;
+  }
+  params.m_flGaitMovement = GaitStep(params, params.origin, params.angles[1], dt);
 }
 
 void StudioPlayerBlend(int* pBlend, float* pPitch)
@@ -558,6 +758,8 @@ void CalculateYawBlend(player_anim_params_s& params)
   }
 #endif
   StudioEstimateGait(params);
+  GaitReverse(params, params.angles[1], params.m_flGaitMovement);
+
   // calc side to side turning
   float flYaw = fmod(params.angles[1] - params.gaityaw, 360.0f);
 
@@ -566,23 +768,6 @@ void CalculateYawBlend(player_anim_params_s& params)
 
   else if (flYaw > 180)
     flYaw -= 360;
-
-  if (params.m_flGaitMovement)
-  {
-    float maxyaw = 120.0;
-    if (flYaw > maxyaw)
-    {
-      params.gaityaw -= 180;
-      params.m_flGaitMovement = -params.m_flGaitMovement;
-      flYaw -= 180;
-    }
-    else if (flYaw < -maxyaw)
-    {
-      params.gaityaw += 180;
-      params.m_flGaitMovement = -params.m_flGaitMovement;
-      flYaw += 180;
-    }
-  }
 
   float blend_yaw = (flYaw / 90.0) * 128.0 + 127.0;
   blend_yaw = clamp<float>(blend_yaw, 0.0f, 255.0f);
@@ -781,7 +966,7 @@ void HL_StudioProcessGait(player_anim_params_s& params)
 
 void StudioProcessGait(player_anim_params_s& params)
 {
-  mstudioseqdesc_t* pseqdesc;
+  mstudioseqdesc_t* pseqdesc = nullptr;
   float dt = params.m_clTime - params.m_clOldTime;
 
   if (dt < 0.f)
@@ -790,32 +975,23 @@ void StudioProcessGait(player_anim_params_s& params)
   else if (dt > 1.f)
     dt = 1.f;
 
+  auto ent = INDEXENT(params.playerId);
+  studiohdr_t* pstudiohdr = ent ? (studiohdr_t*)GET_MODEL_PTR(ent) : nullptr;
+
+  if (pstudiohdr)
+    pseqdesc = (mstudioseqdesc_t*)((byte*)pstudiohdr + pstudiohdr->seqindex) + params.gaitsequence;
+
+  // with client frames the gait frame advances per frame inside the estimation
+  if (g_gait_frames)
+    g_gait_frames->seqdesc = pseqdesc;
 
   CalculateYawBlend(params);
   CalculatePitchBlend(params);
-  auto ent = INDEXENT(params.playerId);
-  if (!ent)
-  {
-    return;
-  }
-  studiohdr_t* pstudiohdr = (studiohdr_t*)GET_MODEL_PTR(ent);
 
-  if (!pstudiohdr)
+  if (!pseqdesc || g_gait_frames)
     return;
 
-  pseqdesc = (mstudioseqdesc_t*)((byte*)pstudiohdr + pstudiohdr->seqindex) + params.gaitsequence;
-
-  // calc gait frame
-  if (pseqdesc->linearmovement.x > 0.0f)
-    params.gaitframe += (params.m_flGaitMovement / pseqdesc->linearmovement.x) * pseqdesc->numframes;
-  else
-    params.gaitframe += params.framerate * pseqdesc->fps * dt;
-
-  // do modulo
-  params.gaitframe -= int(params.gaitframe / pseqdesc->numframes) * pseqdesc->numframes;
-
-  if (params.gaitframe < 0)
-    params.gaitframe += pseqdesc->numframes;
+  GaitAdvanceFrame(params, pseqdesc, params.m_flGaitMovement, dt);
 }
 
 void NormalizeAngles(vec3_t& angles)
@@ -1235,9 +1411,15 @@ bool OnMetaAttach()
 
   CVAR_REGISTER(&hf_hitbox_fix);
   CVAR_REGISTER(&hf_debug);
+  CVAR_REGISTER(&hf_gait_clientframes);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
   phf_debug = CVAR_GET_POINTER(hf_debug.name);
+  phf_gait_clientframes = CVAR_GET_POINTER(hf_gait_clientframes.name);
+
+  // client frame durations come from rehlds only, plain hlds keeps the old gait timing
+  if (g_RehldsHookchains)
+    g_RehldsHookchains->SV_EstablishTimeBase()->registerHook(SV_EstablishTimeBase_Hook);
 
   HF_Init_Config();
   HF_Exec_Config();
@@ -1333,6 +1515,9 @@ bool OnMetaAttach()
 
 void OnMetaDetach()
 {
+  if (g_RehldsHookchains)
+    g_RehldsHookchains->SV_EstablishTimeBase()->unregisterHook(SV_EstablishTimeBase_Hook);
+
   subhook_remove(Server_GetBlendingInterfaceHook);
   (*orig_ppinterface)->SV_StudioSetupBones = orig_interface.SV_StudioSetupBones;
 
