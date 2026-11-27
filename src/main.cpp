@@ -133,6 +133,7 @@ public:
   bool can_debug = false;
   player_anim_params_s processed_params[32];
   float lastTimeReceived{};
+  bool last_sent[32]{}; // per player: the latest packet carried it
 
   // durations of the client frames (seconds, oldest first) the host sent in its latest packet
   static inline constexpr size_t k_MaxClientFrames = 96;
@@ -155,8 +156,16 @@ public:
   double next_cvar_query = 0;
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
-  void add_history(int id, uint32_t out_seq, entity_state_t* state)
+  bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
+  void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
   {
+    // a player the packet does not carry (out of PVS, EF_NODRAW): its state holds leftovers of another entity
+    if (!sent)
+    {
+      last_sent[id] = false;
+      return;
+    }
+
     player_ent_hist_params_s params;
     params.sequence = state->sequence;
     params.gaitsequence = state->gaitsequence;
@@ -180,7 +189,9 @@ public:
     params.blending[0] = state->blending[0];
     params.blending[1] = state->blending[1];
     params.sendtime = gpGlobals->time;
-    params.nointerp = (state->effects & EF_NOINTERP) != 0;
+    // the client starts a player that reappears in the packets from this state, without interpolation
+    params.nointerp = (state->effects & EF_NOINTERP) || !last_sent[id];
+    last_sent[id] = true;
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
   }
@@ -799,6 +810,16 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
     }
   }
 
+  char marked[96];
+
+  if (processor.gait_mark[player])
+  {
+    processor.gait_mark[player] = false;
+    snprintf(marked, sizeof(marked), "MARK (hbf_mark)%s%s", reason ? ", " : "", reason ? reason : "");
+    reason = marked;
+    console = true;
+  }
+
   if (!reason)
     return;
 
@@ -826,6 +847,28 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
     processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
 
   GaitLogWrite(text, console);
+}
+
+// hbf_mark (client console command, with hbf_gait_log on): marks the moment the viewer sees a wrong hitbox,
+// the next update of every player he sees is logged with MARK
+void ClientCommandPre(edict_t* pEntity)
+{
+  if (!phf_gait_log->value || strcmp(CMD_ARGV(0), "hbf_mark"))
+    RETURN_META(MRES_IGNORED);
+
+  const int host_id = ENTINDEX(pEntity) - 1;
+
+  if (host_id >= 0 && host_id < 32)
+  {
+    for (auto& mark : PlayerAnimProcessor[host_id].gait_mark)
+      mark = true;
+
+    char text[160];
+    snprintf(text, sizeof(text), "[HBF %.3f] \"%s\": hbf_mark\n", gpGlobals->time, STRING(pEntity->v.netname));
+    GaitLogWrite(text, true);
+  }
+
+  RETURN_META(MRES_SUPERCEDE);
 }
 
 // the gait as the client saw it: one step per client frame of the host, origin and yaw moved evenly across them
@@ -1341,7 +1384,10 @@ int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict
     RETURN_META_VALUE(MRES_IGNORED, 0);
   }
   auto id = ENTINDEX(ent) - 1;
-  PlayerAnimProcessor[host_id].add_history(id, _host_client->netchan.outgoing_sequence, state);
+
+  // the engine sends the player only if AddToFullPack returned 1
+  const int sent = META_RESULT_STATUS >= MRES_OVERRIDE ? META_RESULT_OVERRIDE_RET(int) : META_RESULT_ORIG_RET(int);
+  PlayerAnimProcessor[host_id].add_history(id, _host_client->netchan.outgoing_sequence, state, sent != 0);
 
   RETURN_META_VALUE(MRES_IGNORED, 0);
 }
