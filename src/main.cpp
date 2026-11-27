@@ -14,6 +14,10 @@ cvar_t hf_debug = { "hbf_debug", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL
 cvar_t* phf_debug;
 cvar_t hf_gait_clientframes = { "hbf_gait_clientframes", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t* phf_gait_clientframes;
+cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
+cvar_t* phf_gait_log;
+char g_GaitLogPath[MAX_PATH];
+FILE* g_GaitLogFile = nullptr;
 cvar_t* phf_hitbox_fix;
 
 
@@ -139,6 +143,19 @@ public:
   uint32_t gait_packet[32]{}; // per player: packet whose frames already drove its gait
   float gait_prev_yaw[32]{}; // per player: yaw at the end of the previous gait update
   bool gait_prev_yaw_valid[32]{};
+
+  // hbf_gait_log: the host's client rates, measured over one-second windows
+  double rate_window_start = 0;
+  uint32_t rate_frames = 0;
+  uint32_t rate_packets = 0;
+  double rate_frame_seconds = 0;
+  float fps_real = 0; // client frames per real second
+  float fps_by_msec = 0; // client frames per second of their own durations (differs if the client rounds msec)
+  float packets_per_sec = 0;
+  char cvar_values[4][16]{}; // fps_max, cl_updaterate, cl_cmdrate, ex_interp
+  double next_cvar_query = 0;
+  double next_snapshot[32]{};
+  bool gait_was_moving[32]{};
   void add_history(int id, uint32_t out_seq, entity_state_t* state)
   {
     player_ent_hist_params_s params;
@@ -292,6 +309,8 @@ struct gait_frames_s
   float prev_yaw;
   bool has_prev_yaw;
   mstudioseqdesc_t* seqdesc; // gait sequence, set by StudioProcessGait
+  int host_id; // for hbf_gait_log
+  int player_id;
 };
 gait_frames_s* g_gait_frames = nullptr;
 
@@ -332,6 +351,32 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   if (!++processor.client_frames_packet)
     processor.client_frames_packet = 1;
+
+  // client rates for hbf_gait_log
+  const double now = api->GetRealTime();
+
+  processor.rate_frames += processor.client_frame_count;
+  processor.rate_packets++;
+
+  for (size_t i = 0; i < processor.client_frame_count; i++)
+    processor.rate_frame_seconds += processor.client_frames[i];
+
+  if (!processor.rate_window_start)
+  {
+    processor.rate_window_start = now;
+  }
+  else if (now - processor.rate_window_start >= 1.0)
+  {
+    const double elapsed = now - processor.rate_window_start;
+
+    processor.fps_real = float(processor.rate_frames / elapsed);
+    processor.fps_by_msec = processor.rate_frame_seconds > 0 ? float(processor.rate_frames / processor.rate_frame_seconds) : 0.0f;
+    processor.packets_per_sec = float(processor.rate_packets / elapsed);
+    processor.rate_window_start = now;
+    processor.rate_frames = 0;
+    processor.rate_packets = 0;
+    processor.rate_frame_seconds = 0;
+  }
 }
 
 void SV_EstablishTimeBase_Hook(IRehldsHook_SV_EstablishTimeBase* chain, IGameClient* game_client, usercmd_s* cmds, int dropped, int numbackup, int numcmds)
@@ -345,8 +390,22 @@ subhook_t GetProcAddressHook{};
 subhook_t dlsymHook{};
 std::unordered_map<uint32_t, AnimProcessor*> cvar_requests;
 
+// hbf_gait_log: which host asked for which of its cvars
+std::unordered_map<uint32_t, std::pair<int, int>> gait_cvar_requests;
+const char* const k_GaitLogCvars[4] = { "fps_max", "cl_updaterate", "cl_cmdrate", "ex_interp" };
+
 void CvarValue2_PreHook(const edict_t* pEnt, int requestID, const char* cvarName, const char* cvarValue)
 {
+  auto gait_request = gait_cvar_requests.find(requestID);
+
+  if (gait_request != gait_cvar_requests.end())
+  {
+    auto [host_id, cvar] = gait_request->second;
+    gait_cvar_requests.erase(gait_request);
+
+    snprintf(PlayerAnimProcessor[host_id].cvar_values[cvar], sizeof(PlayerAnimProcessor[host_id].cvar_values[cvar]), "%s", cvarValue);
+    RETURN_META(MRES_IGNORED);
+  }
   auto found = cvar_requests.find(requestID);
   if (found == cvar_requests.end())
   {
@@ -434,6 +493,19 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
   nofind = 0;
 
+  // hbf_gait_log shows the client settings, asked every 5 seconds
+  if (phf_gait_log->value && api->GetRealTime() >= PlayerAnimProcessor[host_id].next_cvar_query)
+  {
+    PlayerAnimProcessor[host_id].next_cvar_query = api->GetRealTime() + 5.0;
+
+    for (int cvar = 0; cvar < 4; cvar++)
+    {
+      auto request_id = MAKE_REQUESTID(PLID);
+      gait_cvar_requests[request_id] = { host_id, cvar };
+      g_engfuncs.pfnQueryClientCvarValue2(pEntity, k_GaitLogCvars[cvar], request_id);
+    }
+  }
+
   size_t frame_index = SV_UPDATE_MASK & (_host_client->netchan.incoming_acknowledged);
   frame = &_host_client->frames[frame_index];
   auto cmd = _host_client->lastcmd;
@@ -493,6 +565,8 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         gait.count = processor.client_frame_count;
         processor.gait_packet[client_id] = processor.client_frames_packet;
       }
+      gait.host_id = host_id;
+      gait.player_id = client_id;
       g_gait_frames = &gait;
     }
     UpdateClientAnimParams(client_id, host_id, params, dt);
@@ -627,6 +701,122 @@ void GaitAdvanceFrame(player_anim_params_s& params, mstudioseqdesc_t* pseqdesc, 
     params.gaitframe += pseqdesc->numframes;
 }
 
+float NormalizeYaw(float yaw)
+{
+  yaw = fmod(yaw, 360.0f);
+
+  if (yaw < -180)
+    yaw += 360;
+
+  else if (yaw > 180)
+    yaw -= 360;
+
+  return yaw;
+}
+
+void GaitLogWrite(const char* text, bool console)
+{
+  if (!g_GaitLogFile && g_GaitLogPath[0])
+    g_GaitLogFile = fopen(g_GaitLogPath, "a");
+
+  if (g_GaitLogFile)
+  {
+    fputs(text, g_GaitLogFile);
+    fflush(g_GaitLogFile);
+  }
+
+  if (console)
+    SERVER_PRINT(text);
+}
+
+// what one gait update did, for hbf_gait_log
+struct gait_log_stats_s
+{
+  float legs_before;
+  float turn_speed_before;
+  Vector start;
+  Vector delta;
+  int frames;
+  int walking_frames;
+  int long_frames;
+  float min_dt;
+  float max_dt;
+  float max_speed;
+};
+
+void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait, const gait_log_stats_s& stats)
+{
+  auto& processor = PlayerAnimProcessor[gait.host_id];
+  const int player = gait.player_id;
+  const bool walking = stats.walking_frames > 0;
+  const bool was_walking = processor.gait_was_moving[player];
+  const float moved = stats.delta.Length();
+  const float legs_turn = NormalizeYaw(params.gaityaw - stats.legs_before);
+  const char* reason = nullptr;
+  bool console = true;
+
+  processor.gait_was_moving[player] = walking;
+
+  if (moved > 64)
+    reason = "teleport (spawn)";
+  else if (stats.long_frames)
+    reason = "client frame of 0.25 s or longer: legs jump to the body";
+  else if (walking && moved < 0.25f)
+    reason = "MICRO-MOVE COUNTED AS WALKING";
+  else if (walking != was_walking)
+    reason = walking ? "starts walking" : "stops walking";
+  else if (!walking && moved > 0)
+  {
+    reason = "micro-move below walking speed";
+    console = false;
+  }
+  else if (!walking && fabs(legs_turn) >= 1.0f)
+    reason = "legs turn to the body";
+  else if (params.m_flYawModifier != stats.turn_speed_before)
+    reason = "legs turn speed changed";
+
+  const double now = api->GetRealTime();
+
+  if (phf_gait_log->value >= 2 && now >= processor.next_snapshot[player])
+  {
+    processor.next_snapshot[player] = now + 1.0;
+
+    if (!reason)
+    {
+      reason = "snapshot";
+      console = false;
+    }
+  }
+
+  if (!reason)
+    return;
+
+  auto host_client = api->GetClient(gait.host_id);
+  auto player_client = api->GetClient(player);
+  const char* host_name = host_client && host_client->edict ? STRING(host_client->edict->v.netname) : "?";
+  const char* player_name = player_client && player_client->edict ? STRING(player_client->edict->v.netname) : "?";
+  const Vector end = stats.start + stats.delta;
+  const float updates = host_client && host_client->next_messageinterval > 0 ? float(1.0 / host_client->next_messageinterval) : 0.0f;
+  char text[1536];
+
+  snprintf(text, sizeof(text),
+    "[HBF %.3f] \"%s\" sees \"%s\": %s\n"
+    "  legs %.2f -> %.2f, body %.2f, twist %.2f, turn speed %.2f -> %.2f\n"
+    "  frames %d (%.0f..%.0f ms), walking %d, long %d, moved %.5f (%.5f %.5f %.5f), max speed %.2f u/s (walking from 5)\n"
+    "  prevgaitorigin %.5f %.5f %.5f -> %.5f %.5f %.5f\n"
+    "  gaitframe %.3f, gaitmovement %.4f, clTime %.6f, clOldTime %.6f\n"
+    "  viewer: fps %.1f real / %.1f by msec, cmd %.1f/s, upd %.1f/s | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s\n",
+    gpGlobals->time, host_name, player_name, reason,
+    stats.legs_before, params.gaityaw, params.angles[1], NormalizeYaw(params.angles[1] - params.gaityaw), stats.turn_speed_before, params.m_flYawModifier,
+    stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, stats.long_frames, moved, stats.delta.x, stats.delta.y, stats.delta.z, stats.max_speed,
+    stats.start.x, stats.start.y, stats.start.z, end.x, end.y, end.z,
+    params.gaitframe, params.m_flGaitMovement, params.m_clTime, params.m_clOldTime,
+    processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates,
+    processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
+
+  GaitLogWrite(text, console);
+}
+
 // the gait as the client saw it: one step per client frame of the host, origin and yaw moved evenly across them
 void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_frames_s& gait)
 {
@@ -659,6 +849,7 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_fra
   const float start_yaw = end_yaw - yaw_delta;
   float elapsed = 0;
   float movement = 0;
+  gait_log_stats_s stats{ params.gaityaw, params.m_flYawModifier, start, delta, 0, 0, 0, 1.0f, 0.0f, 0.0f };
 
   for (size_t i = 0; i < gait.count; i++)
   {
@@ -671,14 +862,30 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_fra
 
     const float frac = elapsed / total;
     const float yaw = start_yaw + yaw_delta * frac;
+    const Vector point = start + delta * frac;
 
-    movement = GaitStep(params, start + delta * frac, yaw, dt);
+    stats.frames++;
+    stats.min_dt = std::min(stats.min_dt, dt);
+    stats.max_dt = std::max(stats.max_dt, dt);
+    stats.max_speed = std::max(stats.max_speed, (point - params.m_prevgaitorigin).Length() / dt);
+
+    if (dt >= 0.25f)
+      stats.long_frames++;
+
+    movement = GaitStep(params, point, yaw, dt);
+
+    if (movement)
+      stats.walking_frames++;
+
     GaitReverse(params, yaw, movement);
 
     if (gait.seqdesc)
       GaitAdvanceFrame(params, gait.seqdesc, movement, dt);
   }
   params.m_flGaitMovement = movement; // the client keeps the movement of its last frame
+
+  if (phf_gait_log->value)
+    GaitLogUpdate(params, gait, stats);
 }
 
 void StudioEstimateGait(player_anim_params_s& params)
@@ -1199,6 +1406,18 @@ bool HF_Init_Config()
   }
 
   snprintf(g_ExecConfigCmd, sizeof(g_ExecConfigCmd), "exec \"%s%s\"\n", szRelativePath, CFG_FILE);
+
+  // hbf_gait_log writes next to the plugin
+  snprintf(g_GaitLogPath, sizeof(g_GaitLogPath), "%s", pszPluginDir);
+
+  char* slash = strrchr(g_GaitLogPath, '/');
+  char* backslash = strrchr(g_GaitLogPath, '\\');
+
+  if (!slash || (backslash && backslash > slash))
+    slash = backslash;
+
+  char* name = slash ? slash + 1 : g_GaitLogPath;
+  snprintf(name, sizeof(g_GaitLogPath) - (name - g_GaitLogPath), "hbf_gait.log");
   return true;
 }
 
@@ -1412,10 +1631,12 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_hitbox_fix);
   CVAR_REGISTER(&hf_debug);
   CVAR_REGISTER(&hf_gait_clientframes);
+  CVAR_REGISTER(&hf_gait_log);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
   phf_debug = CVAR_GET_POINTER(hf_debug.name);
   phf_gait_clientframes = CVAR_GET_POINTER(hf_gait_clientframes.name);
+  phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
   if (g_RehldsHookchains)
@@ -1517,6 +1738,12 @@ void OnMetaDetach()
 {
   if (g_RehldsHookchains)
     g_RehldsHookchains->SV_EstablishTimeBase()->unregisterHook(SV_EstablishTimeBase_Hook);
+
+  if (g_GaitLogFile)
+  {
+    fclose(g_GaitLogFile);
+    g_GaitLogFile = nullptr;
+  }
 
   subhook_remove(Server_GetBlendingInterfaceHook);
   (*orig_ppinterface)->SV_StudioSetupBones = orig_interface.SV_StudioSetupBones;
