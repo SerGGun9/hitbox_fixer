@@ -157,6 +157,7 @@ public:
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
+  uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
   {
     // a player the packet does not carry (out of PVS, EF_NODRAW): its state holds leftovers of another entity
@@ -1521,42 +1522,6 @@ FARPROC WINAPI GetProcAddressHooked(
 }
 #endif
 
-void COM_Munge2(unsigned char* data, int len, int seq)
-{
-  static const unsigned char mungify_table2[] =
-  {
-    0x05, 0x61, 0x7A, 0xED,
-    0x1B, 0xCA, 0x0D, 0x9B,
-    0x4A, 0xF1, 0x64, 0xC7,
-    0xB5, 0x8E, 0xDF, 0xA0
-  };
-  int i;
-  int mungelen;
-  int c;
-  int* pc;
-  unsigned char* p;
-  int j;
-
-  mungelen = len & ~3;
-  mungelen /= 4;
-
-  for (i = 0; i < mungelen; i++)
-  {
-    pc = (int*)&data[i * 4];
-    c = *pc;
-    c ^= ~seq;
-    c = bswap(c);
-
-    p = (unsigned char*)&c;
-    for (j = 0; j < 4; j++)
-    {
-      *p++ ^= (0xa5 | (j << j) | j | mungify_table2[(i + j) & 0x0f]);
-    }
-
-    c ^= seq;
-    *pc = c;
-  }
-}
 void (SendDebugInfo)(size_t player_index);
 void StartFramePost()
 {
@@ -1583,6 +1548,10 @@ void (SendDebugInfo)(size_t player_index)
     return;
 
   if (!PlayerAnimProcessor[player_index].can_debug)
+    return;
+
+  // the previous debug data still waits in the datagram (the packet was not sent yet, e.g. choke)
+  if (PlayerAnimProcessor[player_index].debug_packet == host_plr->netchan.outgoing_sequence)
     return;
 
   bool full_info = phf_debug->value == 2;
@@ -1638,23 +1607,25 @@ void (SendDebugInfo)(size_t player_index)
 
   size_t worst_size = LZ4_compressBound(buffer.TellPut());
   std::vector<char> output(worst_size);
-  size_t output_size = LZ4_compress_fast(static_cast<const char*>(buffer.Base()), output.data(), buffer.TellPut(), worst_size, 1);
+  const uint32_t output_size = LZ4_compress_fast(static_cast<const char*>(buffer.Base()), output.data(), buffer.TellPut(), worst_size, 1);
 
-  buffer.SeekPut(CUtlBuffer::SEEK_HEAD, 0);
-  uint32_t w1 = host_plr->netchan.outgoing_sequence;
-  uint32_t w2 = host_plr->netchan.incoming_sequence - 1;
-  buffer.PutInt(w1);
-  buffer.PutInt(w2);
-  buffer.PutChar(55); // Time scale used only in HLTV	
-  buffer.PutChar(0xff);
-  buffer.PutUnsignedInt(output_size);
+  // the data rides in the regular packet: a packet of its own took a sequence number, so the client saw
+  // every second update empty (jerky interpolation) and the server took the ping from a frame it never sent
+  constexpr int k_MaxDebugBytes = 2000; // the rest of the 4000 byte packet stays for the game
+  constexpr unsigned char k_SvcTimescale = 55; // engine message unused outside HLTV, hitbox_vis reads it
+  const int message_size = 1 + 1 + sizeof(output_size) + output_size;
+  auto& datagram = host_plr->datagram;
 
-  buffer.Put(output.data(), output_size);
-  uint32_t seq = *(uint32_t*)(buffer.Base());
-  COM_Munge2(reinterpret_cast<unsigned char*>(buffer.Base()) + 8, buffer.TellPut() - 8, seq & 0xff);
-  //buffer.PutChar(0);
-  api->SendPacket(buffer.TellPut(), buffer.Base(), host_plr->netchan);
-  host_plr->netchan.outgoing_sequence++;
+  if (datagram.cursize + message_size > k_MaxDebugBytes)
+    return;
+
+  byte* out = datagram.data + datagram.cursize;
+  out[0] = k_SvcTimescale;
+  out[1] = 0xff;
+  memcpy(out + 2, &output_size, sizeof(output_size));
+  memcpy(out + 2 + sizeof(output_size), output.data(), output_size);
+  datagram.cursize += message_size;
+  PlayerAnimProcessor[player_index].debug_packet = host_plr->netchan.outgoing_sequence;
 }
 void C_ServerActivate(edict_t* pEdictList, int edictCount, int clientMax)
 {
