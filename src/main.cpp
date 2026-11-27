@@ -286,6 +286,10 @@ public:
       }
     }
 
+    // the client takes the sequence from the state it interpolates to, so a respawn switches the
+    // animation together with the position: no moment of a living player standing over its corpse
+    params.render_sequence = (next ? next : from)->sequence;
+
     // render time older than the history: the oldest known state, newer than everything: the newest
     if (!from)
     {
@@ -628,7 +632,7 @@ float GaitStep(player_anim_params_s& params, const Vector& origin, float yaw, fl
   double flYaw = yaw - params.gaityaw;
 
 
-  if (params.sequence > 100) {
+  if (params.render_sequence > 100) {
     params.gaityaw += flYaw;
     return movement;
   }
@@ -836,13 +840,13 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
     "  legs %.2f -> %.2f, body %.2f, twist %.2f, turn speed %.2f -> %.2f\n"
     "  frames %d (%.0f..%.0f ms), walking %d, long %d, moved %.5f (%.5f %.5f %.5f), max speed %.2f u/s (walking from 5)\n"
     "  prevgaitorigin %.5f %.5f %.5f -> %.5f %.5f %.5f\n"
-    "  gaitframe %.3f, gaitmovement %.4f, clTime %.6f, clOldTime %.6f\n"
+    "  gaitframe %.3f, gaitmovement %.4f, clTime %.6f, clOldTime %.6f, sequence %d (drawn %d)\n"
     "  viewer: fps %.1f real / %.1f by msec, cmd %.1f/s, upd %.1f/s | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s\n",
     gpGlobals->time, host_name, player_name, reason,
     stats.legs_before, params.gaityaw, params.angles[1], NormalizeYaw(params.angles[1] - params.gaityaw), stats.turn_speed_before, params.m_flYawModifier,
     stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, stats.long_frames, moved, stats.delta.x, stats.delta.y, stats.delta.z, stats.max_speed,
     stats.start.x, stats.start.y, stats.start.z, end.x, end.y, end.z,
-    params.gaitframe, params.m_flGaitMovement, params.m_clTime, params.m_clOldTime,
+    params.gaitframe, params.m_flGaitMovement, params.m_clTime, params.m_clOldTime, params.sequence, params.render_sequence,
     processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates,
     processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
 

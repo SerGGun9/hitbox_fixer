@@ -31,6 +31,7 @@ public:
 	unsigned char blending[2];
 	float m_flGaitMovement;
 	float m_flYawModifier;
+	int render_sequence; // sequence of the state the client draws now: its interpolation target, not the newest packet
 
 	void pack_params(size_t player_index, CUtlBuffer& buffer, float (*bone_transform)[MAXSTUDIOBONES][3][4], size_t num_bones)
 	{
