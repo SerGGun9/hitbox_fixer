@@ -133,7 +133,6 @@ public:
   bool can_debug = false;
   player_anim_params_s processed_params[32];
   float lastTimeReceived{};
-  uint32_t last_proccesed_seq = 0;
 
   // durations of the client frames (seconds, oldest first) the host sent in its latest packet
   static inline constexpr size_t k_MaxClientFrames = 96;
@@ -180,121 +179,134 @@ public:
     params.controller[3] = state->controller[3];
     params.blending[0] = state->blending[0];
     params.blending[1] = state->blending[1];
+    params.sendtime = gpGlobals->time;
+    params.nointerp = (state->effects & EF_NOINTERP) != 0;
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
   }
   bool process_anims(int id, uint32_t last_out, uint32_t recv_seq, double lerp, double frametime, player_anim_params_s& params)
   {
-    if (recv_seq == last_proccesed_seq)
+    // only states really sent in the last k_MaxHistory packets count (empty or stale slots are skipped)
+    auto is_recent = [last_out](uint32_t seq)
     {
-      //params.m_clOldTime = params.m_clTime;
-      //params.m_clTime += frametime;
-    }
-    auto processed = false;
-    player_ent_hist_params_s* to_lerp = nullptr;
-    size_t end = (last_out) % k_MaxHistory;
-    for (size_t i = (last_out + 1) % k_MaxHistory; i != end; i = (i + 1) % k_MaxHistory)
-    {
-      auto& [seq, hist] = history[id][i];
+      return seq != 0 && int32_t(last_out - seq) > 0 && int32_t(last_out - seq) <= int32_t(k_MaxHistory);
+    };
 
-      if (seq >= recv_seq)
+    // the newest state the client had received: the acknowledged packet or the last one before it
+    player_ent_hist_params_s* to_lerp = nullptr;
+    uint32_t to_seq = 0;
+
+    for (auto& [seq, hist] : history[id])
+    {
+      if (is_recent(seq) && int32_t(recv_seq - seq) >= 0 && (!to_lerp || int32_t(seq - to_seq) > 0))
       {
         to_lerp = &hist;
-        break;
+        to_seq = seq;
       }
     }
-    float target_time = -1;
-    if (to_lerp)
+
+    if (!to_lerp)
+      return false;
+
+    params.sequence = to_lerp->sequence;
+    params.gaitsequence = to_lerp->gaitsequence;
+    params.frame = uint32_t(to_lerp->frame);
+
+    params.origin = to_lerp->origin;
+    params.angles = to_lerp->angles;
+
+    params.m_clOldTime = params.m_clTime;
+    params.m_clTime = to_lerp->animtime + frametime;
+
+    params.animtime = to_lerp->animtime;
+    params.framerate = to_lerp->framerate;
+
+    if (params.sequence < 0)
+      params.sequence = 0;
+
+    // sequence has changed, hold the previous sequence info
+    if (params.sequence != params.prevsequence)
     {
-      target_time = to_lerp->animtime - lerp;
-    }
-    player_ent_hist_params_s* from_lerp = nullptr;
-    player_ent_hist_params_s* max_lerp = nullptr;
+      params.sequencetime = params.animtime + 0.01f;
 
-    for (size_t i = (last_out + 1) % k_MaxHistory; i != end; i = (i + 1) % k_MaxHistory)
-    {
-      auto& [seq, hist] = history[id][i];
-
-      if ((hist.animtime) <= target_time)
-      {
-        if (!from_lerp || hist.animtime > from_lerp->animtime)
-          from_lerp = &hist;
-      }
-
-      if (seq < recv_seq)
-      {
-        continue;
-      }
-      processed = true;
-      params.sequence = hist.sequence ;
-      params.gaitsequence = hist.gaitsequence;
-      params.frame = uint32_t(hist.frame);
-
-      params.origin.x = hist.origin.x;
-      params.origin.y = hist.origin.y;
-      params.origin.z = hist.origin.z;
-
-      params.angles.x = hist.angles.x;
-      params.angles.y = hist.angles.y;
-      params.angles.z = hist.angles.z;
-
-      params.m_clOldTime = params.m_clTime;
-      params.m_clTime = hist.animtime + frametime;
-
-      params.animtime = hist.animtime;
-      params.framerate = hist.framerate;
-
-      if (params.sequence < 0)
-        params.sequence = 0;
-
-      // sequence has changed, hold the previous sequence info
-      if (params.sequence != params.prevsequence)
-      {
-        params.sequencetime = params.animtime + 0.01f;
-
-        // save current blends to right lerping from last sequence
-        for (int i = 0; i < 2; i++)
-          params.prevseqblending[i] = params.blending[i];
-        params.prevsequence = params.sequence; // save old sequence	
-      }
-
-      // copy controllers
-      for (int i = 0; i < 4; i++)
-      {
-        if (hist.controller[i] != params.controller[i])
-          params.prevcontroller[i] = params.controller[i];
-      }
-
-      // copy blends
+      // save current blends to right lerping from last sequence
       for (int i = 0; i < 2; i++)
-        params.prevblending[i] = params.blending[i];
-
-      params.controller[0] = hist.controller[0];
-      params.controller[1] = hist.controller[1];
-      params.controller[2] = hist.controller[2];
-      params.controller[3] = hist.controller[3];
-      params.blending[0] = hist.blending[0];
-      params.blending[1] = hist.blending[1];
-      break;
+        params.prevseqblending[i] = params.blending[i];
+      params.prevsequence = params.sequence; // save old sequence	
     }
-    if (from_lerp != nullptr && to_lerp != nullptr)
+
+    // copy controllers
+    for (int i = 0; i < 4; i++)
     {
-      float from_time = from_lerp->animtime;
-      float to_time = to_lerp->animtime;
-      float frac = 0.0;
-      vec3_t delta;
-      VectorSubtract(from_lerp->origin, to_lerp->origin, delta);
-
-#define bound( min, num, max )	((num) >= (min) ? ((num) < (max) ? (num) : (max)) : (min))
-      if (from_time != to_time)
-        frac = bound(0.0, (to_time - target_time) / (to_time - from_time), 1.2);
-
-
-      VectorMA(to_lerp->origin, frac, delta, params.origin);
-      InterpolateAngles(to_lerp->angles, from_lerp->angles, params.angles, frac);
+      if (to_lerp->controller[i] != params.controller[i])
+        params.prevcontroller[i] = params.controller[i];
     }
 
-    return processed;
+    // copy blends
+    for (int i = 0; i < 2; i++)
+      params.prevblending[i] = params.blending[i];
+
+    params.controller[0] = to_lerp->controller[0];
+    params.controller[1] = to_lerp->controller[1];
+    params.controller[2] = to_lerp->controller[2];
+    params.controller[3] = to_lerp->controller[3];
+    params.blending[0] = to_lerp->blending[0];
+    params.blending[1] = to_lerp->blending[1];
+
+    // position and angles like the client renders them: lerp_msec behind, between the two received
+    // states around that moment, on the time the packets were sent (the player's own animtime may stall)
+    const float render_time = float(to_lerp->sendtime - lerp);
+    player_ent_hist_params_s* from = nullptr;
+    player_ent_hist_params_s* next = nullptr;
+
+    for (auto& [seq, hist] : history[id])
+    {
+      if (!is_recent(seq) || int32_t(to_seq - seq) < 0)
+        continue;
+
+      if (hist.sendtime <= render_time)
+      {
+        if (!from || hist.sendtime > from->sendtime)
+          from = &hist;
+      }
+      else if (!next || hist.sendtime < next->sendtime)
+      {
+        next = &hist;
+      }
+    }
+
+    // render time older than the history: the oldest known state, newer than everything: the newest
+    if (!from)
+    {
+      params.origin = next->origin;
+      params.angles = next->angles;
+    }
+    else if (!next)
+    {
+      params.origin = from->origin;
+      params.angles = from->angles;
+    }
+    else
+    {
+      vec3_t delta;
+      VectorSubtract(next->origin, from->origin, delta);
+
+      // a teleport (spawn) is not interpolated, like in the engine's lag compensation
+      if (next->nointerp || fabs(delta[0]) > 128 || fabs(delta[1]) > 128 || fabs(delta[2]) > 128)
+      {
+        params.origin = next->origin;
+        params.angles = next->angles;
+      }
+      else
+      {
+        const float frac = next->sendtime > from->sendtime ? (render_time - from->sendtime) / (next->sendtime - from->sendtime) : 1.0f;
+
+        VectorMA(from->origin, frac, delta, params.origin);
+        InterpolateAngles(from->angles, next->angles, params.angles, frac);
+      }
+    }
+
+    return true;
   }
 
 
@@ -582,7 +594,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
   }
   PlayerAnimProcessor[host_id].lastTimeReceived = _host_client->netchan.last_received;
-  PlayerAnimProcessor[host_id].last_proccesed_seq = _host_client->netchan.incoming_acknowledged;
   RETURN_META(MRES_IGNORED);
 }
 

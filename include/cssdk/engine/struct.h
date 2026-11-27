@@ -108,6 +108,8 @@ struct player_ent_hist_params_s
 	float sequencetime;
 	float animtime;
 	double framerate;
+	float sendtime; // server time of the packet that carried this state (the client interpolates on it)
+	bool nointerp; // EF_NOINTERP: the client does not interpolate into this state
 };
 
 
