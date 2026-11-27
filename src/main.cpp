@@ -5,6 +5,7 @@
 #endif
 #include <subhook.h>
 #include <lz4.h>
+#include <algorithm>
 
 cvar_t* sv_unlag;
 cvar_t* sv_maxunlag;
@@ -158,6 +159,7 @@ public:
   bool gait_was_moving[32]{};
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
+  int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
   void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
   {
     // a player the packet does not carry (out of PVS, EF_NODRAW): its state holds leftovers of another entity
@@ -1534,6 +1536,14 @@ void StartFramePost()
   }
 
 }
+// hbf_debug: seconds the engine charges a channel per sent byte (Netchan_Transmit)
+double DebugRateCost(const netchan_t& chan)
+{
+  const float lan_rate = CVAR_GET_FLOAT("sv_lan_rate");
+  if (CVAR_GET_FLOAT("sv_lan") != 0.0f && lan_rate > 1000.0f)
+    return 1.0 / lan_rate;
+  return 1.0 / chan.rate;
+}
 void (SendDebugInfo)(size_t player_index)
 {
   auto host_plr = api->GetClient(player_index);
@@ -1544,80 +1554,151 @@ void (SendDebugInfo)(size_t player_index)
   if (host_plr->fakeclient)
     return;
 
+  auto& processor = PlayerAnimProcessor[player_index];
+  auto& chan = host_plr->netchan;
+
+  // the packet with the debug data is sent: its bytes come off the rate, so the game packets keep their pace
+  if (processor.debug_bytes && processor.debug_packet != uint32_t(chan.outgoing_sequence))
+  {
+    chan.cleartime -= processor.debug_bytes * DebugRateCost(chan);
+    processor.debug_bytes = 0;
+  }
+
   if (gpGlobals->frametime + api->GetRealTime() < host_plr->next_messagetime)
     return;
 
-  if (!PlayerAnimProcessor[player_index].can_debug)
+  if (!processor.can_debug)
     return;
 
   // the previous debug data still waits in the datagram (the packet was not sent yet, e.g. choke)
-  if (PlayerAnimProcessor[player_index].debug_packet == host_plr->netchan.outgoing_sequence)
+  if (processor.debug_packet == uint32_t(chan.outgoing_sequence))
     return;
 
-  bool full_info = phf_debug->value == 2;
+  // a packet that resends reliable data must fit 1400 bytes, or the engine drops its unreliable part with the world update
+  if (chan.incoming_acknowledged > chan.last_reliable_sequence && chan.incoming_reliable_acknowledged != chan.reliable_sequence)
+    return;
 
-  CUtlBuffer buffer;
-  // 1st version
-  buffer.PutChar(0x1);
+  const bool full_info = phf_debug->value == 2;
+
+  const edict_t* host = host_plr->edict;
+  const Vector eye = host->v.origin + host->v.view_ofs;
+  const float pitch = host->v.v_angle[0] * float(M_PI / 180), yaw = host->v.v_angle[1] * float(M_PI / 180);
+  const Vector forward(cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), -sinf(pitch));
+
+  struct DebugPlayer
+  {
+    int id;
+    float aim; // cosine of the angle between the crosshair and the player
+    size_t num_bones;
+  };
+  std::vector<DebugPlayer> players;
+  static float bones[MAX_CLIENTS][MAXSTUDIOBONES][3][4]; // per player: the bones its hitboxes hang on, the rest zero
+
   for (int i = 0; i < api->GetMaxClients(); i++)
   {
-    if (i == player_index)
-      continue;
-
     auto dst_plr = api->GetClient(i);
-    if (!dst_plr || !dst_plr->active)
-    {
+
+    // hitbox_vis draws the players the client renders: the ones its latest packet carried
+    if (i == int(player_index) || !dst_plr || !dst_plr->active || !processor.last_sent[i])
       continue;
 
-    }
-    auto model = api->GetModel(dst_plr->edict->v.modelindex);
+    const Vector dir = dst_plr->edict->v.origin - eye;
+    const float dist = dir.Length();
+    players.push_back({ i, dist > 0 ? DotProduct(dir, forward) / dist : 1.0f, 0 });
 
-    player_params[player_index] = PlayerAnimProcessor[player_index].processed_params[i];
-    size_t numbones = 0;
-    if (full_info)
+    if (!full_info)
+      continue;
+
+    if (!MDLL_AllowLagCompensation() || sv_unlag->value == 0.0f || !host_plr->lw || !host_plr->lc)
     {
-      if (!MDLL_AllowLagCompensation() || sv_unlag->value == 0.0f || !host_plr->lw || !host_plr->lc)
-      {
-        nofind = 1;
-      }
-      else
-      {
-        nofind = 0;
-      }
-
-      (*orig_ppinterface)->SV_StudioSetupBones(
-        model,
-        dst_plr->edict->v.frame,
-        dst_plr->edict->v.sequence,
-        dst_plr->edict->v.angles,
-        dst_plr->edict->v.origin,
-        dst_plr->edict->v.controller,
-        dst_plr->edict->v.blending,
-        -1,
-        dst_plr->edict);
-
       nofind = 1;
-      auto pstudiohdr = (studiohdr_t*)IEngineStudio.Mod_Extradata(model);
-      numbones = pstudiohdr->numbones;
     }
-    player_params[player_index].pack_params(i, buffer, g_pBoneTransform, numbones);
-  }
-  // End of players loop
-  buffer.PutUnsignedChar(0xff);
+    else
+    {
+      nofind = 0;
+    }
 
-  size_t worst_size = LZ4_compressBound(buffer.TellPut());
-  std::vector<char> output(worst_size);
-  const uint32_t output_size = LZ4_compress_fast(static_cast<const char*>(buffer.Base()), output.data(), buffer.TellPut(), worst_size, 1);
+    // the bones as this client's lag compensation sees the player
+    auto model = api->GetModel(dst_plr->edict->v.modelindex);
+    const auto saved_params = player_params[i];
+    player_params[i] = processor.processed_params[i];
+
+    (*orig_ppinterface)->SV_StudioSetupBones(
+      model,
+      dst_plr->edict->v.frame,
+      dst_plr->edict->v.sequence,
+      dst_plr->edict->v.angles,
+      dst_plr->edict->v.origin,
+      dst_plr->edict->v.controller,
+      dst_plr->edict->v.blending,
+      -1,
+      dst_plr->edict);
+
+    player_params[i] = saved_params;
+    nofind = 1;
+
+    // hitbox_vis reads only the hitbox bones and skips hitbox 20 (shield): the other bones go as zeros, which compress to nearly nothing
+    auto pstudiohdr = (studiohdr_t*)IEngineStudio.Mod_Extradata(model);
+    auto pbbox = (mstudiobbox_t*)((byte*)pstudiohdr + pstudiohdr->hitboxindex);
+    memset(bones[i], 0, sizeof(bones[i]));
+    for (int hitbox = 0; hitbox < pstudiohdr->numhitboxes; hitbox++)
+    {
+      const int bone = pbbox[hitbox].bone;
+      if (hitbox == 20 || bone < 0 || bone >= pstudiohdr->numbones || bone >= MAXSTUDIOBONES)
+        continue;
+
+      memcpy(bones[i][bone], (*g_pBoneTransform)[bone], sizeof(bones[i][bone]));
+      players.back().num_bones = std::max(players.back().num_bones, size_t(bone + 1));
+    }
+  }
+
+  if (players.empty())
+    return;
 
   // the data rides in the regular packet: a packet of its own took a sequence number, so the client saw
   // every second update empty (jerky interpolation) and the server took the ping from a frame it never sent
-  constexpr int k_MaxDebugBytes = 2000; // the rest of the 4000 byte packet stays for the game
+  constexpr int k_MaxDatagram = 2000; // the datagram with the debug data: the rest of the 4000 byte packet stays for the world update
   constexpr unsigned char k_SvcTimescale = 55; // engine message unused outside HLTV, hitbox_vis reads it
-  const int message_size = 1 + 1 + sizeof(output_size) + output_size;
   auto& datagram = host_plr->datagram;
 
-  if (datagram.cursize + message_size > k_MaxDebugBytes)
-    return;
+  // the players nearest the crosshair keep their data; the ones that do not fit go zeroed, so hitbox_vis shows no hitbox for them instead of an old one
+  std::sort(players.begin(), players.end(), [](const DebugPlayer& a, const DebugPlayer& b) { return a.aim > b.aim; });
+  static float no_bones[MAXSTUDIOBONES][3][4]{};
+  std::vector<char> output;
+  uint32_t output_size = 0;
+  int message_size = 0;
+
+  for (size_t kept = players.size();; kept--)
+  {
+    CUtlBuffer buffer;
+    // 1st version
+    buffer.PutChar(0x1);
+    for (size_t n = 0; n < players.size(); n++)
+    {
+      const auto& player = players[n];
+      if (n < kept)
+      {
+        processor.processed_params[player.id].pack_params(player.id, buffer, &bones[player.id], player.num_bones);
+      }
+      else
+      {
+        player_anim_params_s no_params{};
+        no_params.pack_params(player.id, buffer, &no_bones, player.num_bones);
+      }
+    }
+    // End of players loop
+    buffer.PutUnsignedChar(0xff);
+
+    output.resize(LZ4_compressBound(buffer.TellPut()));
+    output_size = LZ4_compress_fast(static_cast<const char*>(buffer.Base()), output.data(), buffer.TellPut(), output.size(), 1);
+    message_size = 1 + 1 + sizeof(output_size) + output_size;
+
+    if (output_size && datagram.cursize + message_size <= k_MaxDatagram)
+      break;
+
+    if (!kept)
+      return;
+  }
 
   byte* out = datagram.data + datagram.cursize;
   out[0] = k_SvcTimescale;
@@ -1625,7 +1706,8 @@ void (SendDebugInfo)(size_t player_index)
   memcpy(out + 2, &output_size, sizeof(output_size));
   memcpy(out + 2 + sizeof(output_size), output.data(), output_size);
   datagram.cursize += message_size;
-  PlayerAnimProcessor[player_index].debug_packet = host_plr->netchan.outgoing_sequence;
+  processor.debug_packet = chan.outgoing_sequence;
+  processor.debug_bytes = message_size;
 }
 void C_ServerActivate(edict_t* pEdictList, int edictCount, int clientMax)
 {
