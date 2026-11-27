@@ -197,7 +197,12 @@ typedef IHookChainRegistry<edict_t*, const char*> IRehldsHookRegistry_CreateFake
 
 class IRehldsHookchains {
 public:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine is built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IRehldsHookchains() { }
+#endif
 
 	virtual IRehldsHookRegistry_Steam_NotifyClientConnect* Steam_NotifyClientConnect() = 0;
 	virtual IRehldsHookRegistry_SV_ConnectClient* SV_ConnectClient() = 0;
@@ -300,7 +305,12 @@ struct RehldsFuncs_t {
 
 class IRehldsApi {
 public:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine is built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IRehldsApi() {	}
+#endif
 
 	virtual int GetMajorVersion() = 0;
 	virtual int GetMinorVersion() = 0;

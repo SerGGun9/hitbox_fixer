@@ -253,7 +253,12 @@ struct client_t;
 
 class IRehldsServerStatic {
 public:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine is built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IRehldsServerStatic() { }
+#endif
 
 	virtual int GetMaxClients() = 0;
 	virtual bool IsLogActive() = 0;
@@ -271,7 +276,12 @@ public:
 
 class IRehldsServerData {
 public:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine is built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IRehldsServerData() { }
+#endif
 
 	virtual const char* GetModelName() = 0;
 	virtual const char* GetName() = 0;

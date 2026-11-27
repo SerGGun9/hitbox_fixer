@@ -31,7 +31,12 @@
 template<typename t_ret, typename ...t_args>
 class IHookChain {
 protected:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine and game are built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IHookChain() {}
+#endif
 
 public:
 	virtual t_ret callNext(t_args... args) = 0;
@@ -41,7 +46,12 @@ public:
 template<typename t_ret, typename t_class, typename ...t_args>
 class IHookChainClass {
 protected:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine and game are built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IHookChainClass() {}
+#endif
 
 public:
 	virtual t_ret callNext(t_class*, t_args... args) = 0;
@@ -52,7 +62,12 @@ template<typename ...t_args>
 class IVoidHookChain
 {
 protected:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine and game are built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IVoidHookChain() {}
+#endif
 
 public:
 	virtual void callNext(t_args... args) = 0;
@@ -63,7 +78,12 @@ template<typename t_class, typename ...t_args>
 class IVoidHookChainClass
 {
 protected:
+#if defined(_WIN32) && !defined(_MSC_VER)
+	// the engine and game are built by MSVC: its destructor takes one vtable slot, a GCC-style ABI would use two
+	virtual void msvc_destructor_slot() {}
+#else
 	virtual ~IVoidHookChainClass() {}
+#endif
 
 public:
 	virtual void callNext(t_class*, t_args... args) = 0;
