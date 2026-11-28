@@ -59,6 +59,9 @@ Red and green are the comparison that matters. With several players only the one
 ## Build
 
 Linux, for Windows: `pip install ziglang`, cmake, ninja, then `tools/zig-win32/build.sh` -> `build-win32/bin/hitbox_fix_mm_i386.dll`.
-Rename it to the name metamod's plugins.ini uses. The upstream MSVC / GitHub Actions build works as before.
+Rename it to the name metamod's plugins.ini uses. `.github/workflows/build.yml` runs the same build on GitHub
+(artifact per push to master, zip attached to a release on a tag). MSVC builds were not checked: upstream code fails
+on the current MSVC (`__builtin_bswap*` in `include/cssdk/common/mathlib.h`).
+`dist/vis/hitbox_vis.asi` is the upstream visualizer binary, shipped in the release zip.
 
 `tools/hbf_log_summary.py hbf_gait.log` prints one line per logged gait update.

@@ -85,7 +85,8 @@ Metamod-плагин для **Counter-Strike 1.6** на **ReHLDS**: сервер
 
 ## Сборка
 
-Linux → Windows: `pip install ziglang`, cmake, ninja, затем `tools/zig-win32/build.sh`. Сборка через MSVC и
-GitHub Actions из оригинала тоже работает.
+GitHub собирает модуль сам (Actions → Build): при каждом изменении в `master` готовый архив лежит во вкладке
+Actions, а при новом релизе архив прикрепляется к нему автоматически. Локально (Linux → Windows):
+`pip install ziglang`, cmake, ninja, затем `tools/zig-win32/build.sh`. Сборка через MSVC не проверялась.
 
 Лицензия GPL-3.0, как у оригинала.
