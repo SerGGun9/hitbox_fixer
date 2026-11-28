@@ -1,3 +1,5 @@
+> **serggun fork:** what changed, cvars, tests and build — see [FORK.md](FORK.md).
+
 # Hitbox Fixer ![C/C++ CI](https://github.com/Garey27/hitbox_fixer/workflows/CMake/badge.svg)
 
 This module addresses and resolves incorrect server-side hitboxes for players in **Counter-Strike 1.6**, **Half-Life**, and **Adrenaline Gamer (AG)**.  
