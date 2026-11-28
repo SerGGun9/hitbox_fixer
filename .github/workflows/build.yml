@@ -1,10 +1,10 @@
 # Builds the Windows dll with zig (tools/zig-win32/build.sh), the same way as every fork release.
-# Every push to master: the zip as a workflow artifact. A tag (e.g. a new GitHub release): the zip goes into that release.
+# Every push to a branch: the zip as a workflow artifact. A tag (e.g. a new GitHub release): the zip goes into that release.
 name: Build
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
     tags: ['*']
   workflow_dispatch:
 
