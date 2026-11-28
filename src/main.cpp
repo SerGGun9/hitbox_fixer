@@ -1562,6 +1562,7 @@ void StartFramePost()
     SendDebugInfo(i);
   }
 
+  RETURN_META(MRES_IGNORED);
 }
 // hbf_debug: seconds the engine charges a channel per sent byte (Netchan_Transmit)
 double DebugRateCost(const netchan_t& chan)
