@@ -1,0 +1,58 @@
+# Builds the Windows dll with zig (tools/zig-win32/build.sh), the same way as every fork release.
+# Every push to master: the zip as a workflow artifact. A tag (e.g. a new GitHub release): the zip goes into that release.
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # the version is counted from upstream's tag 2.0.3 (2.0.3.N = N commits after it)
+      - name: Fetch the base version tag
+        run: git fetch --no-tags https://github.com/Garey27/hitbox_fixer.git 'refs/tags/2.0.3:refs/tags/2.0.3'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+          pip install ziglang==0.17.1
+
+      - name: Build
+        run: tools/zig-win32/build.sh build-win32
+
+      - name: Package
+        run: |
+          version=$(git describe --tags --match 2.0.3 | sed -E 's/-([0-9]+)-g.*/.\1/')
+          mkdir -p pkg/addons/hitboxfixer pkg/vis
+          cp build-win32/bin/hitbox_fix_mm_i386.dll pkg/addons/hitboxfixer/hitbox_fix_mm.dll
+          cp dist/hbf.cfg pkg/addons/hitboxfixer/
+          cp dist/vis/hitbox_vis.asi pkg/vis/
+          (cd pkg && zip -r ../hitbox_fix-bin-$version.zip addons vis)
+          echo "ZIP=hitbox_fix-bin-$version.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP }}
+          path: pkg
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP }}
