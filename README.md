@@ -1,56 +1,91 @@
-> **serggun fork:** what changed, cvars, tests and build — see [FORK.md](FORK.md).
+# Hitbox Fixer, форк SerGGun9
 
-# Hitbox Fixer ![C/C++ CI](https://github.com/Garey27/hitbox_fixer/workflows/CMake/badge.svg)
+Metamod-плагин для **Counter-Strike 1.6** на **ReHLDS**: серверные хитбоксы игроков стоят там, где стрелок видел модель
+у себя на экране. Форк [Garey27/hitbox_fixer](https://github.com/Garey27/hitbox_fixer): оригинал заложил основу
+(повторяет на сервере анимацию клиента), этот форк доводит её до совпадения с клиентом.
 
-This module addresses and resolves incorrect server-side hitboxes for players in **Counter-Strike 1.6**, **Half-Life**, and **Adrenaline Gamer (AG)**.  
-Feel free to create an issue if you want support for additional mods.
+Скачать: [Releases](https://github.com/SerGGun9/hitbox_fixer/releases). Техническое описание каждой правки,
+методика тестов и сборка: [FORK.md](FORK.md) и история коммитов.
 
----
+## Что исправлено по сравнению с оригиналом
 
-## Requirements
+- **Ноги стоящего игрока.** Клиент доворачивает ноги за корпусом на каждом своём кадре, оригинал считал это раз
+  в пакет. Ноги на сервере останавливались под другим углом, после рывков сети резко вставали по корпусу. Теперь
+  сервер повторяет поворот по кадрам клиента (их длина приходит в командах игрока).
+- **Кривые спавны и выбросы хитбокса.** В историю попадали «мусорные» состояния игроков, которых пакет не нёс
+  (вне видимости, мёртвые), и хитбокс мог на мгновение улететь, вплоть до точки (0,0,0). Интерполяция шла не по
+  тому времени. После респавна 0,1 с ноги получали неверную скорость поворота, и спавн оставался кривым.
+- **Отставание при движении.** Сервер считал, что игрок видит картинку на один интервал между пакетами раньше,
+  чем на самом деле: при беге хитбокс отставал на ~10 мс (около 2,5 юнита). Поправка измерена и встроена, она
+  подстраивается под `cl_updaterate` игрока.
+- **Анимации верхней части тела.** Кадр анимации (стрельба, перезарядка, установка бомбы, нож, граната) брался
+  не у самого игрока, а у того, чьи кости сервер считал последними, то есть у другого игрока. Плавный переход
+  между анимациями (0,2 с) смешивал новую анимацию с её же первым кадром вместо старой позы.
+- **Отладка ломала сеть.** Данные для hitbox_vis уходили отдельными пакетами, которые занимали номера
+  последовательности: интерполяция дёргалась, net_graph прыгал, пинг считался неверно. Теперь данные идут внутри
+  обычного пакета и не считаются в rate.
 
-One of the following server versions is required:
-- **HLDS** version `8648`  
-- [**REHLDS**](https://github.com/rehlds/rehlds/ReHLDS) version `3.10` or above  
+## Чего удалось добиться
 
----
+Тесты: ReHLDS 3.15, ReGameDLL 5.30, боты YaPB, клиент steam_legacy, сравнение серверного (красного) и
+клиентского (зелёного) хитбокса через hitbox_vis.
 
-## Features & Fixes
+- Стоящий игрок и спавны: совпадают.
+- Бег: совпадает при `cl_updaterate` 101, 60 и 30 и при разных `ex_interp`.
+- Смена анимаций (присел, встал, прыжок, стрельба): по времени совпадает с клиентом.
+- За час тестов 2–3 заметных расхождения, остальное идеально или в пределах погрешности.
 
-- [x] **Fixed broken hitboxes when `numblends == 1`:**  
-  - Issues with animations such as crouching, standing, reloading, or planting C4 are now resolved.
-- [x] **Hitbox backtrack based on client-side positions:**  
-  - Ensures smoother and more accurate hitbox synchronization between server and client.
-- [x] **Fixed hitbox position on spawn:**  
-  - Resolved issues caused by incorrect backtracking logic, ensuring hitboxes are calculated correctly at spawn time.
+## Возможные проблемы и ограничения
 
----
+- **Ноги после поворота могут расходиться на 1–2°.** Клиент поворачивает их по точной длине кадра, сервер знает
+  её только с точностью до миллисекунды. Это не убрать.
+- **Редкие случаи:** кривой спавн, ноги не доворачиваются после «присел и развернулся». Если ловите такое,
+  включите `hbf_gait_log 1`, нажмите `hbf_mark` и приложите `hbf_gait.log` к issue.
+- **Пауза сервера:** мир стоит, стрелять нельзя, а клиент продолжает анимировать модель, поэтому на паузе хитбоксы
+  визуально расходятся. После снятия паузы должны сойтись за секунду.
+- **На сервере не исправить:** потерю пакетов (клиент угадывает положение наперёд), пинг выше `sv_maxunlag`
+  (0,5 с), фризы самой игры, «убили за стеной» с точки зрения жертвы.
+- **Повороты ног по кадрам работают только на ReHLDS.** На чистом HLDS модуль работает со старым расчётом ног.
+- **Проверено только на Windows и клиенте steam_legacy (build 8684).** Новый билд игры (25th Anniversary) и
+  Linux-сервер не проверялись. В релизе только Windows-версия.
+- Правки анимаций верхней части тела (2.0.3.12) свежие и проверены меньше остальных.
 
-## Downloads
+## Установка
 
-Get the latest release builds here:  
-➡️ [**Release Builds**](https://github.com/Garey27/hitbox_fixer/releases)
+1. `hitbox_fix_mm.dll` и `hbf.cfg` положить в `cstrike/addons/hitboxfixer/`.
+2. В `cstrike/addons/metamod/plugins.ini` добавить строку `win32 addons/hitboxfixer/hitbox_fix_mm.dll`.
+3. `hbf.cfg` выполняется при запуске сервера. Все настройки можно менять и на ходу из консоли сервера или через `rcon`.
 
----
+## Настройки
 
-## TODO
+| Cvar | По умолчанию | Что делает |
+| --- | --- | --- |
+| `hbf_enabled` | 1 | Сам фикс. |
+| `hbf_gait_clientframes` | 1 | Ноги по кадрам клиента (только ReHLDS). 0 = как в оригинале. |
+| `hbf_lerp_packet` | 1 | Поправка на интервал между пакетами. 0 = как в оригинале. |
+| `hbf_debug` | 0 | Данные для hitbox_vis: 1 = параметры, 2 = хитбоксы. Только для тестов. |
+| `hbf_gait_log` | 0 | Лог ног в `hbf_gait.log` рядом с плагином, 2 = плюс снимок раз в секунду. Только для тестов. |
+| `hbf_anim_drawn` | 0 | Тест, держать 0. |
+| `hbf_lerp_shift` | 0 | Тест: сдвиг времени в мс, меняет настоящую регистрацию попаданий. Держать 0. |
 
-- [ ] **Fully implement `setupbones` logic for non-player entities.**
+## hitbox_vis.asi (только для проверки)
 
----
+Показывает в игре серверный хитбокс (красный) и клиентский (зелёный). Модулю для работы он не нужен:
+регистрация попаданий одинакова для всех игроков, с ним и без него.
 
-### Changelog (Alpha Update):
+1. Положить `hitbox_vis.asi` в папку игры, рядом с `hl.exe`. Работает только на клиенте steam_legacy.
+2. На сервере `hbf_debug 2`.
+3. Сравнивать красный с зелёным. Зелёный отстаёт от модели примерно на пинг: это хитбокс из того момента, на
+   который сервер уже ответил, так и задумано. При нескольких игроках полные данные приходят только для того,
+   кто ближе к прицелу.
+4. Бинд для пометок: `bind F6 "hbf_mark; snapshot"` (вместе с `hbf_gait_log 1`). Лог хранит события до
+   нажатия, так что можно жать с опозданием.
 
-- Moved animation code from `AddToFullpack` to `Prethink` + `AddToFullpack` for improved accuracy in simulating client-side behavior.
-- Code for `StudioEstimateGait` is now aligned with the **CS 1.6 client**, significantly reducing desynchronization on player spawn. However, exact `frametime` replication is not feasible.
-- Enhanced handling of `ex_interp`.
-- Added **hitbox visualizer** as a `.asi` plugin:
-  - Currently supports only **one player** and is configured for **Counter-Strike**.
+Посторонний код в процессе игры может стоить бана VAC: на чужие серверы с VAC с hitbox_vis не заходите.
 
-#### Using the Visualizer:
-1. Launch **Half-Life/CS** and **HLDS** with the `-insecure` flag.
-2. Copy the `hitbox_vis.asi` file to the Half-Life folder.
-3. Start the game and connect to a server.
-4. On the server, set the following cvars:
-   - `hbf_debug 1` for basic animation parameter output.
-   - `hbf_debug 2` for detailed debugging (shows hitboxes exactly as calculated by the server).
+## Сборка
+
+Linux → Windows: `pip install ziglang`, cmake, ninja, затем `tools/zig-win32/build.sh`. Сборка через MSVC и
+GitHub Actions из оригинала тоже работает.
+
+Лицензия GPL-3.0, как у оригинала.
