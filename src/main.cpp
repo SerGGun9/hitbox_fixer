@@ -37,8 +37,10 @@ extern studiohdr_t* g_pstudiohdr;
 extern float(*g_pRotationMatrix)[3][4];
 extern float(*g_pBoneTransform)[128][3][4];
 extern void CS_StudioProcessParams(int player, player_anim_params_s& params);
+extern float StudioEstimateFrame(const player_anim_params_s& params, mstudioseqdesc_t* pseqdesc);
+extern void StudioHoldPrevFrame(player_anim_params_s& params, studiohdr_t* pstudiohdr);
 void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player_anim_params_s& prev_params, entity_state_s* state);
-void UpdateClientAnimParams(int id, int host_id, player_anim_params_s& params, float frametime);
+void UpdateClientAnimParams(int id, int host_id, player_anim_params_s& params);
 void VectorMA(const vec_t* veca, float scale, const vec_t* vecm, vec_t* out);
 sv_blending_interface_s** orig_ppinterface;
 sv_blending_interface_s orig_interface;
@@ -139,7 +141,6 @@ class AnimProcessor
 public:
   bool can_debug = false;
   player_anim_params_s processed_params[32];
-  float lastTimeReceived{};
   bool last_sent[32]{}; // per player: the latest packet carried it
 
   // durations of the client frames (seconds, oldest first) the host sent in its latest packet
@@ -204,7 +205,7 @@ public:
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
   }
-  bool process_anims(int id, uint32_t last_out, uint32_t recv_seq, double lerp, double update_interval, double frametime, player_anim_params_s& params)
+  bool process_anims(int id, uint32_t last_out, uint32_t recv_seq, double lerp, double update_interval, player_anim_params_s& params)
   {
     // only states really sent in the last k_MaxHistory packets count (empty or stale slots are skipped)
     auto is_recent = [last_out](uint32_t seq)
@@ -258,31 +259,38 @@ public:
     // from the state the client draws the position toward
     const player_ent_hist_params_s* anim = phf_anim_drawn->value ? (next ? next : from) : to_lerp;
 
-    params.sequence = anim->sequence;
+    const int old_sequence = params.sequence;
+    params.sequence = std::max(anim->sequence, 0);
     params.gaitsequence = anim->gaitsequence;
     params.frame = uint32_t(anim->frame);
 
     params.origin = to_lerp->origin;
     params.angles = to_lerp->angles;
 
+    // the client clock (cl.time): the view time plus the interpolation, the same moment the position is taken at
     params.m_clOldTime = params.m_clTime;
-    params.m_clTime = anim->animtime + frametime;
+    params.m_clTime = float(to_lerp->sendtime + view_ahead);
 
     params.animtime = anim->animtime;
     params.framerate = anim->framerate;
 
-    if (params.sequence < 0)
-      params.sequence = 0;
-
-    // sequence has changed, hold the previous sequence info
-    if (params.sequence != params.prevsequence)
+    // a state the client does not interpolate into (respawn, teleport, reappearing) resets its latched
+    // animation: no blend out of the sequence before it (the death pose after a respawn)
+    if (to_lerp->nointerp)
+    {
+      params.prevsequence = params.sequence;
+      params.sequencetime = 0;
+    }
+    // sequence has changed: the client blends out of the old one for 0.2 s. prevsequence got the new
+    // sequence here, so the blend went from the new sequence's frame 0 instead of the old pose
+    else if (params.sequence != old_sequence)
     {
       params.sequencetime = params.animtime + 0.01f;
 
       // save current blends to right lerping from last sequence
       for (int i = 0; i < 2; i++)
         params.prevseqblending[i] = params.blending[i];
-      params.prevsequence = params.sequence; // save old sequence	
+      params.prevsequence = old_sequence;
     }
 
     // copy controllers
@@ -552,10 +560,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
   size_t frame_index = SV_UPDATE_MASK & (_host_client->netchan.incoming_acknowledged);
   frame = &_host_client->frames[frame_index];
-  auto cmd = _host_client->lastcmd;
-  auto dt = _host_client->netchan.last_received - PlayerAnimProcessor[host_id].lastTimeReceived;
-  if(!dt)
-    dt = cmd.msec * 0.001f;
   float clientLatency = frame->ping_time;
 
   if (sv_maxunlag->value != 0.0f)
@@ -593,7 +597,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     auto& processor = PlayerAnimProcessor[host_id];
     auto& params = processor.processed_params[client_id];
 
-    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, _host_client->next_messageinterval, dt, params);
+    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, _host_client->next_messageinterval, params);
 
     // the client turns the legs once per rendered frame: replay the frames of this packet, once per player
     gait_frames_s gait{};
@@ -613,7 +617,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
       gait.player_id = client_id;
       g_gait_frames = &gait;
     }
-    UpdateClientAnimParams(client_id, host_id, params, dt);
+    UpdateClientAnimParams(client_id, host_id, params);
     g_gait_frames = nullptr;
 
     if (gait.count)
@@ -625,7 +629,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
 
   }
-  PlayerAnimProcessor[host_id].lastTimeReceived = _host_client->netchan.last_received;
   RETURN_META(MRES_IGNORED);
 }
 
@@ -1323,7 +1326,7 @@ void InterpolateAngles(vec3_t start, vec3_t end, vec3_t& output, float frac)
   NormalizeAngles(output);
 }
 
-void UpdateClientAnimParams(int id, int host_id, player_anim_params_s& params, float frametime)
+void UpdateClientAnimParams(int id, int host_id, player_anim_params_s& params)
 {
   params.playerId = id + 1;
 
@@ -1382,6 +1385,16 @@ void UpdateClientAnimParams(int id, int host_id, player_anim_params_s& params, f
       params.prevcontroller[2] = params.controller[2];
       params.prevcontroller[3] = params.controller[3];
       params.final_angles = params.angles;
+    }
+
+    // the HL bone setup estimates the frame itself; the params keep the frame held for the sequence blend
+    auto ent = INDEXENT(params.playerId);
+    auto pstudiohdr = ent ? (studiohdr_t*)GET_MODEL_PTR(ent) : nullptr;
+
+    if (pstudiohdr && params.sequence < pstudiohdr->numseq)
+    {
+      params.f = StudioEstimateFrame(params, (mstudioseqdesc_t*)((byte*)pstudiohdr + pstudiohdr->seqindex) + params.sequence);
+      StudioHoldPrevFrame(params, pstudiohdr);
     }
   }
 

@@ -703,20 +703,21 @@ real_t StudioEstimateFrame(float frame, mstudioseqdesc_t* pseqdesc)
 }
 
 
-float StudioEstimateFrame(mstudioseqdesc_t* pseqdesc)
+// the frame of the main sequence at the client's time, from this player's own params
+float StudioEstimateFrame(const player_anim_params_s& params, mstudioseqdesc_t* pseqdesc)
 {
 	double dfdt, f;
 
 
 	if (1)
 	{
-		if (player_params[player].m_clTime < player_params[player].animtime)
+		if (params.m_clTime < params.animtime)
 		{
 			dfdt = 0;
 		}
 		else
 		{
-			dfdt = (player_params[player].m_clTime - player_params[player].animtime) * player_params[player].framerate * pseqdesc->fps;
+			dfdt = (params.m_clTime - params.animtime) * params.framerate * pseqdesc->fps;
 		}
 	}
 	else
@@ -730,7 +731,7 @@ float StudioEstimateFrame(mstudioseqdesc_t* pseqdesc)
 	}
 	else
 	{
-		f = (player_params[player].frame * (pseqdesc->numframes - 1)) / 256.0;
+		f = (params.frame * (pseqdesc->numframes - 1)) / 256.0;
 	}
 
 	f += dfdt;
@@ -1053,6 +1054,16 @@ void EXT_FUNC HL_StudioSetupBones(model_t* pModel, float frame, int sequence, co
 	}
 }
 
+// the client blends out of the previous sequence for 0.2 s holding it at the frame it last drew, otherwise it keeps
+// that frame current (StudioSetupBones); the bone setup works on a copy, so the params keep it here
+void StudioHoldPrevFrame(player_anim_params_s& params, studiohdr_t* pstudiohdr)
+{
+	const bool blending = params.sequencetime && params.sequencetime + 0.2f > params.m_clTime && params.prevsequence >= 0 && params.prevsequence < pstudiohdr->numseq;
+
+	if (!blending)
+		params.prevframe = params.f;
+}
+
 void CS_StudioProcessParams(int player, player_anim_params_s& params)
 {
 	auto cl = api->GetClient(player);
@@ -1085,7 +1096,10 @@ void CS_StudioProcessParams(int player, player_anim_params_s& params)
 	params.m_nPlayerGaitSequences = params.gaitsequence;
 	
 
-	params.f = StudioEstimateFrame(pseqdesc);
+	// the frame was taken from player_params[player], the global of the last bone setup: another player's
+	// frame, animtime and framerate (or index -1 before the first setup)
+	params.f = StudioEstimateFrame(params, pseqdesc);
+	StudioHoldPrevFrame(params, g_pstudiohdr);
 
 
 	if (params.gaitsequence == ANIM_WALK_SEQUENCE)
