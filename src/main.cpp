@@ -15,6 +15,10 @@ cvar_t hf_debug = { "hbf_debug", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL
 cvar_t* phf_debug;
 cvar_t hf_gait_clientframes = { "hbf_gait_clientframes", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t* phf_gait_clientframes;
+cvar_t hf_anim_drawn = { "hbf_anim_drawn", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
+cvar_t* phf_anim_drawn;
+cvar_t hf_lerp_shift = { "hbf_lerp_shift", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
+cvar_t* phf_lerp_shift;
 cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_gait_log;
 char g_GaitLogPath[MAX_PATH];
@@ -222,54 +226,10 @@ public:
     if (!to_lerp)
       return false;
 
-    params.sequence = to_lerp->sequence;
-    params.gaitsequence = to_lerp->gaitsequence;
-    params.frame = uint32_t(to_lerp->frame);
-
-    params.origin = to_lerp->origin;
-    params.angles = to_lerp->angles;
-
-    params.m_clOldTime = params.m_clTime;
-    params.m_clTime = to_lerp->animtime + frametime;
-
-    params.animtime = to_lerp->animtime;
-    params.framerate = to_lerp->framerate;
-
-    if (params.sequence < 0)
-      params.sequence = 0;
-
-    // sequence has changed, hold the previous sequence info
-    if (params.sequence != params.prevsequence)
-    {
-      params.sequencetime = params.animtime + 0.01f;
-
-      // save current blends to right lerping from last sequence
-      for (int i = 0; i < 2; i++)
-        params.prevseqblending[i] = params.blending[i];
-      params.prevsequence = params.sequence; // save old sequence	
-    }
-
-    // copy controllers
-    for (int i = 0; i < 4; i++)
-    {
-      if (to_lerp->controller[i] != params.controller[i])
-        params.prevcontroller[i] = params.controller[i];
-    }
-
-    // copy blends
-    for (int i = 0; i < 2; i++)
-      params.prevblending[i] = params.blending[i];
-
-    params.controller[0] = to_lerp->controller[0];
-    params.controller[1] = to_lerp->controller[1];
-    params.controller[2] = to_lerp->controller[2];
-    params.controller[3] = to_lerp->controller[3];
-    params.blending[0] = to_lerp->blending[0];
-    params.blending[1] = to_lerp->blending[1];
-
     // position and angles like the client renders them: lerp_msec behind, between the two received
     // states around that moment, on the time the packets were sent (the player's own animtime may stall)
-    const float render_time = float(to_lerp->sendtime - lerp);
+    // hbf_lerp_shift (test): moves that moment, to measure how far it is from the real one
+    const float render_time = float(to_lerp->sendtime - lerp + phf_lerp_shift->value * 0.001);
     player_ent_hist_params_s* from = nullptr;
     player_ent_hist_params_s* next = nullptr;
 
@@ -288,6 +248,55 @@ public:
         next = &hist;
       }
     }
+
+    // the animation: from the newest state (the engine's entity state) or, with hbf_anim_drawn 1 (test),
+    // from the state the client draws the position toward
+    const player_ent_hist_params_s* anim = phf_anim_drawn->value ? (next ? next : from) : to_lerp;
+
+    params.sequence = anim->sequence;
+    params.gaitsequence = anim->gaitsequence;
+    params.frame = uint32_t(anim->frame);
+
+    params.origin = to_lerp->origin;
+    params.angles = to_lerp->angles;
+
+    params.m_clOldTime = params.m_clTime;
+    params.m_clTime = anim->animtime + frametime;
+
+    params.animtime = anim->animtime;
+    params.framerate = anim->framerate;
+
+    if (params.sequence < 0)
+      params.sequence = 0;
+
+    // sequence has changed, hold the previous sequence info
+    if (params.sequence != params.prevsequence)
+    {
+      params.sequencetime = params.animtime + 0.01f;
+
+      // save current blends to right lerping from last sequence
+      for (int i = 0; i < 2; i++)
+        params.prevseqblending[i] = params.blending[i];
+      params.prevsequence = params.sequence; // save old sequence	
+    }
+
+    // copy controllers
+    for (int i = 0; i < 4; i++)
+    {
+      if (anim->controller[i] != params.controller[i])
+        params.prevcontroller[i] = params.controller[i];
+    }
+
+    // copy blends
+    for (int i = 0; i < 2; i++)
+      params.prevblending[i] = params.blending[i];
+
+    params.controller[0] = anim->controller[0];
+    params.controller[1] = anim->controller[1];
+    params.controller[2] = anim->controller[2];
+    params.controller[3] = anim->controller[3];
+    params.blending[0] = anim->blending[0];
+    params.blending[1] = anim->blending[1];
 
     // the client takes the sequence from the state it interpolates to, so a respawn switches the
     // animation together with the position: no moment of a living player standing over its corpse
@@ -1745,11 +1754,15 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_hitbox_fix);
   CVAR_REGISTER(&hf_debug);
   CVAR_REGISTER(&hf_gait_clientframes);
+  CVAR_REGISTER(&hf_anim_drawn);
+  CVAR_REGISTER(&hf_lerp_shift);
   CVAR_REGISTER(&hf_gait_log);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
   phf_debug = CVAR_GET_POINTER(hf_debug.name);
   phf_gait_clientframes = CVAR_GET_POINTER(hf_gait_clientframes.name);
+  phf_anim_drawn = CVAR_GET_POINTER(hf_anim_drawn.name);
+  phf_lerp_shift = CVAR_GET_POINTER(hf_lerp_shift.name);
   phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
