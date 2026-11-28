@@ -19,6 +19,8 @@ cvar_t hf_anim_drawn = { "hbf_anim_drawn", "0", FCVAR_SERVER | FCVAR_PROTECTED, 
 cvar_t* phf_anim_drawn;
 cvar_t hf_lerp_shift = { "hbf_lerp_shift", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_lerp_shift;
+cvar_t hf_lerp_packet = { "hbf_lerp_packet", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
+cvar_t* phf_lerp_packet;
 cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_gait_log;
 char g_GaitLogPath[MAX_PATH];
@@ -202,7 +204,7 @@ public:
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
   }
-  bool process_anims(int id, uint32_t last_out, uint32_t recv_seq, double lerp, double frametime, player_anim_params_s& params)
+  bool process_anims(int id, uint32_t last_out, uint32_t recv_seq, double lerp, double update_interval, double frametime, player_anim_params_s& params)
   {
     // only states really sent in the last k_MaxHistory packets count (empty or stale slots are skipped)
     auto is_recent = [last_out](uint32_t seq)
@@ -228,8 +230,11 @@ public:
 
     // position and angles like the client renders them: lerp_msec behind, between the two received
     // states around that moment, on the time the packets were sent (the player's own animtime may stall)
+    // hbf_lerp_packet: the client's clock keeps running past the newest packet, tests showed its view is
+    // one update interval later (best match at 101 upd/s, fits 60 and 30 that lagged with a fixed shift)
     // hbf_lerp_shift (test): moves that moment, to measure how far it is from the real one
-    const float render_time = float(to_lerp->sendtime - lerp + phf_lerp_shift->value * 0.001);
+    const double view_ahead = (phf_lerp_packet->value ? update_interval : 0.0) + phf_lerp_shift->value * 0.001;
+    const float render_time = float(to_lerp->sendtime - lerp + view_ahead);
     player_ent_hist_params_s* from = nullptr;
     player_ent_hist_params_s* next = nullptr;
 
@@ -588,7 +593,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     auto& processor = PlayerAnimProcessor[host_id];
     auto& params = processor.processed_params[client_id];
 
-    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, dt, params);
+    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, _host_client->next_messageinterval, dt, params);
 
     // the client turns the legs once per rendered frame: replay the frames of this packet, once per player
     gait_frames_s gait{};
@@ -1756,6 +1761,7 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_gait_clientframes);
   CVAR_REGISTER(&hf_anim_drawn);
   CVAR_REGISTER(&hf_lerp_shift);
+  CVAR_REGISTER(&hf_lerp_packet);
   CVAR_REGISTER(&hf_gait_log);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
@@ -1763,6 +1769,7 @@ bool OnMetaAttach()
   phf_gait_clientframes = CVAR_GET_POINTER(hf_gait_clientframes.name);
   phf_anim_drawn = CVAR_GET_POINTER(hf_anim_drawn.name);
   phf_lerp_shift = CVAR_GET_POINTER(hf_lerp_shift.name);
+  phf_lerp_packet = CVAR_GET_POINTER(hf_lerp_packet.name);
   phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
