@@ -20,7 +20,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # версия считается от тега оригинала 2.0.3 (2.0.3.N = N коммитов после него)
+      # версия считается от последнего числового тега X.Y.Z: 2.0.3 оригинала или тега форка (2.0.4); X.Y.Z.N = N коммитов после него
       - name: Fetch the base version tag
         run: git fetch --no-tags https://github.com/Garey27/hitbox_fixer.git 'refs/tags/2.0.3:refs/tags/2.0.3'
 
@@ -44,7 +44,7 @@ jobs:
 
       - name: Package
         run: |
-          version=$(git describe --tags --match 2.0.3 | sed -E 's/-([0-9]+)-g.*/.\1/')
+          version=$(git describe --tags --match "[0-9]*.[0-9]*.[0-9]*" --exclude "*.*.*.*" --exclude "*[!0-9.]*" | sed -E 's/-([0-9]+)-g.*/.\1/')
           mkdir -p pkg/addons/hitboxfixer pkg/vis
           cp build-win32/bin/hitbox_fix_mm_i386.dll pkg/addons/hitboxfixer/hitbox_fix_mm.dll
           cp dist/hbf.cfg pkg/addons/hitboxfixer/
