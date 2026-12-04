@@ -12,6 +12,9 @@
 #include <utils/patch.hpp>
 #include <gl/GL.h>
 #include <array>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <CStudioModelRenderer.h>
 #include <rehlds/engine/mathlib_e.h>
 #include <utlbuffer.h>
@@ -75,6 +78,249 @@ struct extra_player_info
 	float(bone_transform_client)[64][128][3][4];
 	float(bone_transform)[128][3][4];
 } extra_info[32];
+
+// hbf_vis_log: what the client drew for a player on each frame and what the server computed for the same frame
+// (its data comes back with the acknowledgement of that frame's command). hbf_vis.log gets the offset of the
+// server's clock every 10 s and every frame around a spawn, a mismatch and hbf_vis_mark
+struct vis_frame_s
+{
+	int seq; // outgoing sequence of the frame's command, 0: no frame
+	int packet; // newest server packet the client had
+	double cltime;
+	vec3_t origin; // where the gait saw the player (prevgaitorigin)
+	float body_yaw;
+	float gaityaw;
+	float gaitframe;
+	float yaw_speed; // baseline.fuser1: how fast the standing legs follow the body
+	int sequence;
+	int gaitsequence;
+	float msg_time; // the newest state: time of its packet
+	float animtime;
+	float ph_time[2]; // the two newest entries of the position history the engine interpolates on
+	bool server; // the server's data for this frame arrived
+	double server_cltime;
+	vec3_t server_origin;
+	float server_gaityaw;
+	float server_gaitframe;
+};
+
+struct vis_player_s
+{
+	vis_frame_s frames[64];
+	int spawn_countdown; // frames left until the spawn is logged
+	bool mismatch;
+	int matching; // compared frames in a row that match, while a mismatch lasts
+	double next_dump; // client time before which a mismatch is not logged again
+	bool dead;
+};
+
+struct vis_clock_s
+{
+	int n[2]; // frames without / with a new server packet
+	double sum[2];
+	double sum_sq;
+	double min, max;
+	double next_report;
+} vis_clock;
+
+vis_player_s vis_players[32];
+FILE* vis_log = nullptr;
+cvar_t* hbf_vis_log = nullptr;
+
+void VisWrite(const char* format, ...)
+{
+	if (!vis_log)
+	{
+		vis_log = fopen("hbf_vis.log", "a");
+
+		if (!vis_log)
+			return;
+	}
+	va_list args;
+	va_start(args, format);
+	vfprintf(vis_log, format, args);
+	va_end(args);
+}
+
+float VisAngleDiff(float a, float b)
+{
+	float d = fmodf(a - b, 360.0f);
+
+	if (d > 180.0f)
+		d -= 360.0f;
+	else if (d < -180.0f)
+		d += 360.0f;
+
+	return d;
+}
+
+// every frame of the player between its 48 last commands, the newest last
+void VisDump(int player, const char* reason)
+{
+	const auto& p = vis_players[player];
+	const int last = cls->netchan.outgoing_sequence;
+
+	VisWrite("== %s, player %d, ex_interp %.3f, cl_updaterate %.0f\n", reason, player + 1,
+		oEngine.pfnGetCvarFloat("ex_interp"), oEngine.pfnGetCvarFloat("cl_updaterate"));
+
+	for (int seq = last - 47; seq <= last; seq++)
+	{
+		const auto& f = p.frames[seq & 63];
+
+		if (f.seq != seq)
+			continue;
+
+		char server[200] = "";
+
+		if (f.server)
+		{
+			snprintf(server, sizeof(server), " | sv %+.2f ms pos %+.3f %+.3f %+.3f legs %.1f (%+.1f) gf %.2f",
+				(f.cltime - f.server_cltime) * 1000.0, f.server_origin[0] - f.origin[0], f.server_origin[1] - f.origin[1],
+				f.server_origin[2] - f.origin[2], f.server_gaityaw, VisAngleDiff(f.server_gaityaw, f.gaityaw), f.server_gaitframe);
+		}
+		VisWrite("%d %.5f pkt %d | pos %.3f %.3f %.3f body %.1f legs %.1f gf %.2f turn %.2f seq %d/%d"
+			" | msg %.4f anim %.4f ph %.4f %.4f%s\n",
+			seq, f.cltime, f.packet, f.origin[0], f.origin[1], f.origin[2], f.body_yaw, f.gaityaw, f.gaitframe,
+			f.yaw_speed, f.sequence, f.gaitsequence, f.msg_time, f.animtime, f.ph_time[0], f.ph_time[1], server);
+	}
+	fflush(vis_log);
+}
+
+void VisRecordFrame(int player, cl_entity_t* ent, double cltime)
+{
+	if (!hbf_vis_log || !hbf_vis_log->value || player < 0 || player >= 32)
+		return;
+
+	auto info = g_pStudio->PlayerInfo(player);
+	auto& p = vis_players[player];
+	const int seq = cls->netchan.outgoing_sequence;
+	auto& f = p.frames[seq & 63];
+
+	f = {};
+	f.seq = seq;
+	f.packet = cls->netchan.incoming_sequence;
+	f.cltime = cltime;
+	VectorCopy(info->prevgaitorigin, f.origin);
+	f.body_yaw = ent->angles[1];
+	f.gaityaw = info->gaityaw;
+	f.gaitframe = info->gaitframe;
+	f.yaw_speed = ent->baseline.fuser1;
+	f.sequence = ent->curstate.sequence;
+	f.gaitsequence = ent->curstate.gaitsequence;
+	f.msg_time = ent->curstate.msg_time;
+	f.animtime = ent->curstate.animtime;
+	f.ph_time[0] = ent->ph[ent->current_position & HISTORY_MASK].animtime;
+	f.ph_time[1] = ent->ph[(ent->current_position - 1) & HISTORY_MASK].animtime;
+
+	const bool dead = f.sequence > 100;
+
+	if (p.dead && !dead)
+		p.spawn_countdown = 40;
+
+	p.dead = dead;
+
+	if (p.spawn_countdown && !--p.spawn_countdown)
+		VisDump(player, "spawn");
+}
+
+// the server's data for the frame of the acknowledged command
+void VisCompare(int player, const player_anim_params_s& server)
+{
+	if (!hbf_vis_log || !hbf_vis_log->value || player >= 32)
+		return;
+
+	auto& p = vis_players[player];
+	const int seq = cls->netchan.incoming_acknowledged;
+	auto& f = p.frames[seq & 63];
+
+	if (f.seq != seq)
+		return;
+
+	f.server = true;
+	f.server_cltime = server.m_clTime;
+	VectorCopy(server.m_prevgaitorigin, f.server_origin);
+	f.server_gaityaw = server.gaityaw;
+	f.server_gaitframe = server.gaitframe;
+
+	// the clock: how far the server put this frame from the client's time
+	const auto& before = p.frames[(seq - 1) & 63];
+	const int with_packet = before.seq == seq - 1 && before.packet != f.packet;
+	const double offset = (f.cltime - f.server_cltime) * 1000.0;
+
+	if (vis_clock.n[0] + vis_clock.n[1] == 0)
+	{
+		vis_clock.min = vis_clock.max = offset;
+
+		if (!vis_clock.next_report)
+			vis_clock.next_report = f.cltime + 10.0;
+	}
+	vis_clock.n[with_packet]++;
+	vis_clock.sum[with_packet] += offset;
+	vis_clock.sum_sq += offset * offset;
+	vis_clock.min = min(vis_clock.min, offset);
+	vis_clock.max = max(vis_clock.max, offset);
+
+	if (f.cltime >= vis_clock.next_report)
+	{
+		const int n = vis_clock.n[0] + vis_clock.n[1];
+		const double mean = (vis_clock.sum[0] + vis_clock.sum[1]) / n;
+		const double sd = sqrt(max(0.0, vis_clock.sum_sq / n - mean * mean));
+
+		VisWrite("[%.3f] clock: client - server %+.2f ms (sd %.2f, %+.2f..%+.2f) over %d frames"
+			" | frames with a new packet %+.2f (%d), without %+.2f (%d) | ex_interp %.3f fps_max %.0f\n",
+			f.cltime, mean, sd, vis_clock.min, vis_clock.max, n,
+			vis_clock.n[1] ? vis_clock.sum[1] / vis_clock.n[1] : 0.0, vis_clock.n[1],
+			vis_clock.n[0] ? vis_clock.sum[0] / vis_clock.n[0] : 0.0, vis_clock.n[0],
+			oEngine.pfnGetCvarFloat("ex_interp"), oEngine.pfnGetCvarFloat("fps_max"));
+		fflush(vis_log);
+
+		const double next = f.cltime + 10.0;
+		vis_clock = {};
+		vis_clock.next_report = next;
+	}
+
+	// a mismatch is logged once, when it starts, with the frames that led to it
+	const float legs = fabsf(VisAngleDiff(f.server_gaityaw, f.gaityaw));
+	vec3_t delta;
+	VectorSubtract(f.server_origin, f.origin, delta);
+	const float moved = sqrtf(DotProduct(delta, delta));
+	const float frames = fabsf(f.server_gaitframe - f.gaitframe);
+
+	if (f.sequence > 100)
+		return;
+
+	if (legs > 3.0f || moved > 1.0f || frames > 3.0f)
+	{
+		p.matching = 0;
+
+		if (!p.mismatch && f.cltime >= p.next_dump)
+		{
+			char reason[128];
+			snprintf(reason, sizeof(reason), "mismatch at %d: legs %+.1f, position %.2f, gait frame %+.2f",
+				seq, VisAngleDiff(f.server_gaityaw, f.gaityaw), moved, f.server_gaitframe - f.gaitframe);
+			VisDump(player, reason);
+			p.next_dump = f.cltime + 2.0;
+		}
+		p.mismatch = true;
+	}
+	else if (p.mismatch && legs < 1.0f && moved < 0.3f && frames < 1.5f && ++p.matching >= 20)
+	{
+		VisWrite("[%.3f] player %d matches again\n", f.cltime, player + 1);
+		p.mismatch = false;
+	}
+}
+
+void VisMark()
+{
+	for (int player = 0; player < 32; player++)
+	{
+		const auto& f = vis_players[player].frames[cls->netchan.outgoing_sequence & 63];
+		const auto& before = vis_players[player].frames[(cls->netchan.outgoing_sequence - 1) & 63];
+
+		if (f.seq == cls->netchan.outgoing_sequence || before.seq == cls->netchan.outgoing_sequence - 1)
+			VisDump(player, "hbf_vis_mark");
+	}
+}
 
 void DrawString(int x, int y, float r, float g, float b, float a, DWORD alignment, const char* msg, ...)
 {
@@ -422,6 +668,7 @@ struct CStudioModelRendererHook :public CGameStudioModelRenderer
 			StudioDrawHulls(&(extra_info[m_nPlayerIndex].bone_transform_client[cls->netchan.incoming_acknowledged & 63]), false);
 			StudioDrawHulls(&(extra_info[m_nPlayerIndex].bone_transform), true);
 			memcpy(&extra_info[m_nPlayerIndex].bone_transform_client[cls->netchan.outgoing_sequence & 63], m_pbonetransform, sizeof(float[128][3][4]));
+			VisRecordFrame(m_nPlayerIndex, m_pCurrentEntity, m_clTime);
 		}
 	}
 };
@@ -451,6 +698,7 @@ void Parse_Timescale()
 		if (player != 0xff)
 		{
 			extra_info[player].server_anim_params.unpack_params(buf, &extra_info[player].bone_transform, extra_info[player].num_bones);
+			VisCompare(player, extra_info[player].server_anim_params);
 		}
 	} while (buf.TellGet() < output_size);
 }
@@ -635,6 +883,8 @@ void init_patchers()
 #endif
 
 	oEngine.pfnRegisterVariable("hbf_debug_vis", "1.0", 0);
+	hbf_vis_log = oEngine.pfnRegisterVariable("hbf_vis_log", "1", 0);
+	oEngine.pfnAddCommand("hbf_vis_mark", VisMark);
 	size_t renderfinal_index;
 	if (g_pStudio->IsHardware())
 		renderfinal_index = 21;

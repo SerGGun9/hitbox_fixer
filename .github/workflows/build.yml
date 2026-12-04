@@ -56,3 +56,26 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ZIP }}
+
+  # клиентский hitbox_vis.asi собирается только MSVC (Windows): архив hitbox_vis во вкладке Actions
+  vis:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Fetch the base version tag
+        run: git fetch --no-tags https://github.com/Garey27/hitbox_fixer.git 'refs/tags/2.0.3:refs/tags/2.0.3'
+
+      - name: Build
+        run: |
+          cmake -S . -B build-vis -A Win32
+          cmake --build build-vis --config Release --target HitboxVis
+          Copy-Item build-vis/bin/Release/hitbox_vis.dll hitbox_vis.asi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hitbox_vis
+          path: hitbox_vis.asi
