@@ -94,6 +94,7 @@ struct vis_frame_s
 	float yaw_speed; // baseline.fuser1: how fast the standing legs follow the body
 	int sequence;
 	int gaitsequence;
+	int gait_frames; // frames in the gait sequence: the gait frame wraps there
 	float msg_time; // the newest state: time of its packet
 	float animtime;
 	float ph_time[2]; // the two newest entries of the position history the engine interpolates on
@@ -163,12 +164,17 @@ void VisDump(int player, const char* reason)
 	VisWrite("== %s, player %d, ex_interp %.3f, cl_updaterate %.0f\n", reason, player + 1,
 		oEngine.pfnGetCvarFloat("ex_interp"), oEngine.pfnGetCvarFloat("cl_updaterate"));
 
+	double window_start = 0;
+
 	for (int seq = last - 47; seq <= last; seq++)
 	{
 		const auto& f = p.frames[seq & 63];
 
 		if (f.seq != seq)
 			continue;
+
+		if (!window_start)
+			window_start = f.cltime;
 
 		char server[200] = "";
 
@@ -183,10 +189,24 @@ void VisDump(int player, const char* reason)
 			seq, f.cltime, f.packet, f.origin[0], f.origin[1], f.origin[2], f.body_yaw, f.gaityaw, f.gaitframe,
 			f.yaw_speed, f.sequence, f.gaitsequence, f.msg_time, f.animtime, f.ph_time[0], f.ph_time[1], server);
 	}
+
+	// the position history the engine interpolated these frames on, oldest first
+	const auto ent = oEngine.GetEntityByIndex(player + 1);
+
+	if (ent)
+	{
+		for (int i = ent->current_position - HISTORY_MASK; i <= ent->current_position; i++)
+		{
+			const auto& ph = ent->ph[i & HISTORY_MASK];
+
+			if (ph.animtime && ph.animtime >= window_start - 0.15)
+				VisWrite("ph %.5f pos %.3f %.3f %.3f yaw %.1f\n", ph.animtime, ph.origin[0], ph.origin[1], ph.origin[2], ph.angles[1]);
+		}
+	}
 	fflush(vis_log);
 }
 
-void VisRecordFrame(int player, cl_entity_t* ent, double cltime)
+void VisRecordFrame(int player, cl_entity_t* ent, studiohdr_t* header, double cltime)
 {
 	if (!hbf_vis_log || !hbf_vis_log->value || player < 0 || player >= 32)
 		return;
@@ -207,6 +227,10 @@ void VisRecordFrame(int player, cl_entity_t* ent, double cltime)
 	f.yaw_speed = ent->baseline.fuser1;
 	f.sequence = ent->curstate.sequence;
 	f.gaitsequence = ent->curstate.gaitsequence;
+
+	if (header && f.gaitsequence >= 0 && f.gaitsequence < header->numseq)
+		f.gait_frames = ((mstudioseqdesc_t*)((byte*)header + header->seqindex) + f.gaitsequence)->numframes;
+
 	f.msg_time = ent->curstate.msg_time;
 	f.animtime = ent->curstate.animtime;
 	f.ph_time[0] = ent->ph[ent->current_position & HISTORY_MASK].animtime;
@@ -284,7 +308,12 @@ void VisCompare(int player, const player_anim_params_s& server)
 	vec3_t delta;
 	VectorSubtract(f.server_origin, f.origin, delta);
 	const float moved = sqrtf(DotProduct(delta, delta));
-	const float frames = fabsf(f.server_gaitframe - f.gaitframe);
+	float gait = f.server_gaitframe - f.gaitframe;
+
+	if (f.gait_frames > 0)
+		gait -= f.gait_frames * floorf(gait / f.gait_frames + 0.5f);
+
+	const float frames = fabsf(gait);
 
 	if (f.sequence > 100)
 		return;
@@ -297,7 +326,7 @@ void VisCompare(int player, const player_anim_params_s& server)
 		{
 			char reason[128];
 			snprintf(reason, sizeof(reason), "mismatch at %d: legs %+.1f, position %.2f, gait frame %+.2f",
-				seq, VisAngleDiff(f.server_gaityaw, f.gaityaw), moved, f.server_gaitframe - f.gaitframe);
+				seq, VisAngleDiff(f.server_gaityaw, f.gaityaw), moved, gait);
 			VisDump(player, reason);
 			p.next_dump = f.cltime + 2.0;
 		}
@@ -668,7 +697,7 @@ struct CStudioModelRendererHook :public CGameStudioModelRenderer
 			StudioDrawHulls(&(extra_info[m_nPlayerIndex].bone_transform_client[cls->netchan.incoming_acknowledged & 63]), false);
 			StudioDrawHulls(&(extra_info[m_nPlayerIndex].bone_transform), true);
 			memcpy(&extra_info[m_nPlayerIndex].bone_transform_client[cls->netchan.outgoing_sequence & 63], m_pbonetransform, sizeof(float[128][3][4]));
-			VisRecordFrame(m_nPlayerIndex, m_pCurrentEntity, m_clTime);
+			VisRecordFrame(m_nPlayerIndex, m_pCurrentEntity, m_pStudioHeader, m_clTime);
 		}
 	}
 };
