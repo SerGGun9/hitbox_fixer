@@ -173,8 +173,15 @@ public:
   // hbf_view_clock: the client's view time runs with its frames, not in steps with the packets
   static inline constexpr float k_ExtrapMax = 1.2f; // ex_extrapmax: the client draws up to 1.2 of the last step
   std::array<std::pair<uint32_t, float>, k_MaxHistory> packet_times{}; // outgoing sequence -> server time it was sent
-  double frames_time = 0; // server time the latest packet of frames was parsed at
-  uint32_t frames_ack = 0; // the newest packet the client had when it sent those frames
+  uint32_t frames_ack = 0; // the newest packet the client had when it sent the frames of the latest packet
+  double frame_times[k_MaxClientFrames]{}; // server time of each of those frames, on the smoothed frame clock
+  double frame_clock = 0; // server time of the latest client frame
+  bool frame_clock_valid = false;
+  double frame_mean_ms = 0; // mean msec of the client's frames
+  double frame_spread_ms = 0; // mean distance of msec from it
+  double frame_phase_ms = 0.5; // how far the client's clock was past its last whole millisecond, estimated
+  bool frame_mean_valid = false;
+  bool frame_steady = false; // the client's frames are of one length (msec differs from the mean by 0.5 at most)
   double view_lag = 0; // mean of (frame time - send time of the newest packet the client had), seconds
   bool view_lag_valid = false;
   float view_past_newest[32]{}; // hbf_gait_log: per player, view time of the last frame minus the newest packet it had
@@ -237,26 +244,65 @@ public:
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
     packet_times[out_seq % k_MaxHistory] = { out_seq, params.sendtime };
   }
-  // hbf_view_clock: calibrates the view clock with one packet of frames. Frame k was drawn at server time
-  // frames_time minus the later frames; the view clock runs with it at a mean offset such that the mean view
-  // stays where hbf_lerp_packet measured it (the newest packet the client had - lerp + one update interval)
+  // hbf_view_clock: how long a client frame really lasted. msec counts whole milliseconds of the client's clock,
+  // so the frame lies within 1 ms of it, shifted by how far that clock was past its last whole millisecond.
+  // A client at its fps limit draws frames of one length (144.5 fps: 6.92 ms, sent as msec 7 and sometimes 6):
+  // the mean length, kept inside that window. Frames of changing length: msec as it is
+  double frame_length_ms(int msec)
+  {
+    if (!frame_mean_valid)
+    {
+      frame_mean_ms = msec;
+      frame_mean_valid = true;
+    }
+    frame_steady = frame_spread_ms < 0.6;
+
+    const double start = msec - frame_phase_ms;
+    const double length = frame_steady ? clamp<double>(frame_mean_ms, start, start + 0.999) : msec;
+
+    frame_phase_ms += length - msec;
+    frame_spread_ms += (fabs(msec - frame_mean_ms) - frame_spread_ms) * 0.02;
+    frame_mean_ms += (msec - frame_mean_ms) * 0.02;
+    return length;
+  }
+
+  // hbf_view_clock: calibrates the view clock with one packet of frames. The client sent it after its last frame,
+  // the earlier frames were drawn their lengths before. The parse time jumps with the server frames and the network,
+  // the client's own clock runs evenly: the frame clock follows the parse time slowly along the frame lengths
+  // (frames of changing length: the parse time itself).
+  // The view clock runs with it at a mean offset such that the mean view stays where hbf_lerp_packet measured it
+  // (the newest packet the client had - lerp + one update interval)
   void calibrate_view_clock(double now, uint32_t ack)
   {
-    frames_time = now;
     frames_ack = ack;
+
+    double later = 0;
+
+    for (size_t i = client_frame_count; i-- > 0;)
+    {
+      frame_times[i] = now - later;
+      later += clamp<float>(client_frames[i], 0.0f, 1.0f);
+    }
+
+    for (size_t i = 0; i < client_frame_count; i++)
+    {
+      const double expected = frame_clock + clamp<float>(client_frames[i], 0.0f, 1.0f);
+      const double error = frame_times[i] - expected;
+
+      frame_clock = frame_clock_valid && frame_steady && fabs(error) < 0.1 ? expected + error * 0.05 : frame_times[i];
+      frame_clock_valid = true;
+      frame_times[i] = frame_clock;
+    }
 
     const auto& sent = packet_times[ack % k_MaxHistory];
 
     if (sent.first != ack || !ack)
       return;
 
-    double later = 0;
-
     for (size_t i = client_frame_count; i-- > 0;)
     {
-      const double lag = now - later - sent.second;
+      const double lag = frame_times[i] - sent.second;
       const double dt = clamp<float>(client_frames[i], 0.0f, 1.0f);
-      later += dt;
 
       if (!view_lag_valid || fabs(lag - view_lag) > 0.25)
       {
@@ -272,8 +318,9 @@ public:
 
   // hbf_view_clock: where the client draws a player at view time view_time, from the states it had received up to
   // packet `newest`: between the two states around that time, past the newest one along its last step (up to
-  // ex_extrapmax), never across a state it does not interpolate into (EF_NOINTERP, reappearing: it restarts there)
-  bool client_view(int id, uint32_t last_out, uint32_t newest, double view_time, Vector& origin, Vector& angles)
+  // ex_extrapmax), never across a state it does not interpolate into (EF_NOINTERP, reappearing: it restarts there).
+  // sequence: of the state it draws toward, it decides the death pose (see process_anims)
+  bool client_view(int id, uint32_t last_out, uint32_t newest, double view_time, Vector& origin, Vector& angles, int& sequence)
   {
     auto usable = [last_out, newest](uint32_t seq)
     {
@@ -320,11 +367,13 @@ public:
     {
       origin = next->origin;
       angles = next->angles;
+      sequence = next->sequence;
       return true;
     }
 
     float frac = 1.0f;
     const player_ent_hist_params_s* to = from;
+    sequence = (next ? next : from)->sequence;
 
     if (next)
     {
@@ -523,6 +572,7 @@ struct gait_frames_s
   mstudioseqdesc_t* seqdesc; // gait sequence, set by StudioProcessGait
   const Vector* points; // hbf_view_clock: where the client drew the player on each frame
   const float* yaws; // and its yaw
+  const int* sequences; // and the sequence of the state it drew toward
   int host_id; // for hbf_gait_log
   int player_id;
 };
@@ -546,8 +596,11 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   auto add = [&processor](unsigned char msec)
   {
+    const double length_ms = processor.frame_length_ms(msec);
+    processor.rate_frame_seconds += msec * 0.001;
+
     if (processor.client_frame_count < AnimProcessor::k_MaxClientFrames)
-      processor.client_frames[processor.client_frame_count++] = msec * 0.001f;
+      processor.client_frames[processor.client_frame_count++] = float((phf_view_clock->value ? length_ms : msec) * 0.001);
   };
 
   // same order the engine runs them in (SV_ParseMove): lost commands first, then the new ones
@@ -575,9 +628,6 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   processor.rate_frames += processor.client_frame_count;
   processor.rate_packets++;
-
-  for (size_t i = 0; i < processor.client_frame_count; i++)
-    processor.rate_frame_seconds += processor.client_frames[i];
 
   if (!processor.rate_window_start)
   {
@@ -774,30 +824,31 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     // command; its clock (cl.time) is the view time plus the interpolation
     Vector frame_points[AnimProcessor::k_MaxClientFrames];
     float frame_yaws[AnimProcessor::k_MaxClientFrames];
+    int frame_sequences[AnimProcessor::k_MaxClientFrames];
     bool frame_view = false;
 
     if (view_clock)
     {
       const double view_shift = view_ahead - cl_interptime - processor.view_lag;
-      double later = 0;
       frame_view = true;
 
       for (size_t k = processor.client_frame_count; k-- > 0 && frame_view;)
       {
         Vector angles;
+        const double frame_time = processor.frame_times[k];
         frame_view = processor.client_view(client_id, _host_client->netchan.outgoing_sequence, processor.frames_ack,
-          processor.frames_time - later + view_shift, frame_points[k], angles);
+          frame_time + view_shift, frame_points[k], angles, frame_sequences[k]);
         frame_yaws[k] = angles.y;
-        later += clamp<float>(processor.client_frames[k], 0.0f, 1.0f);
 
         if (frame_view && k + 1 == processor.client_frame_count)
         {
           params.origin = frame_points[k];
           params.angles = angles;
-          params.m_clTime = float(processor.frames_time + view_shift + cl_interptime);
+          params.render_sequence = frame_sequences[k];
+          params.m_clTime = float(frame_time + view_shift + cl_interptime);
 
           const auto& newest = processor.packet_times[processor.frames_ack % AnimProcessor::k_MaxHistory];
-          processor.view_past_newest[client_id] = newest.first == processor.frames_ack ? float(processor.frames_time + view_shift - newest.second) : 0.0f;
+          processor.view_past_newest[client_id] = newest.first == processor.frames_ack ? float(frame_time + view_shift - newest.second) : 0.0f;
         }
       }
     }
@@ -828,6 +879,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         {
           gait.points = frame_points;
           gait.yaws = frame_yaws;
+          gait.sequences = frame_sequences;
         }
         processor.gait_packet[client_id] = processor.client_frames_packet;
       }
@@ -1237,6 +1289,9 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_fra
     const float frac = elapsed / total;
     const float yaw = gait.points ? gait.yaws[i] : start_yaw + yaw_delta * frac;
     const Vector point = gait.points ? gait.points[i] : start + delta * frac;
+
+    if (gait.sequences)
+      params.render_sequence = gait.sequences[i];
 
     stats.frames++;
     stats.min_dt = std::min(stats.min_dt, dt);
