@@ -237,6 +237,18 @@ public:
   bool frame_steady = false; // the client's frames are of one length (msec differs from the mean by 0.5 at most)
   double view_lag = 0; // mean of (frame time - send time of the newest packet the client had), seconds
   bool view_lag_valid = false;
+  // hbf_view_clock 2, cl_cmdrate below fps: which frame of a command got a packet. The client reads packets at the
+  // start of a frame, so a frame drawn at least `arrival` after a packet was sent (server clock; the frame's time is
+  // counted back from when its command arrived) had it. The last frame of every command shows where that is: it had
+  // the packet the command acknowledges and not the one after it. arrival is the middle of the bounds these give,
+  // each let go by k_ArrivalRelax per command so that one late packet is forgotten. (The engine's latency, used
+  // before, is the time to the acknowledgement minus the update interval and holds the client's wait for its next
+  // command: at cl_cmdrate 72 the clock went 3-8 ms ahead in 2 commands of 3)
+  static inline constexpr double k_ArrivalRelax = 0.00002;
+  double arrival_low = 0; // the longest time after sending at which a last frame did not have the packet yet
+  double arrival_high = 0; // the shortest time after sending at which a last frame had its newest packet
+  bool arrival_low_valid = false;
+  bool arrival_high_valid = false;
   float view_past_newest[32]{}; // hbf_gait_log: per player, view time of the last frame minus the newest packet it had
 
   // hbf_view_clock 2: the client's clock (cl.time) frame by frame, and for every frame of the latest packet the
@@ -271,6 +283,7 @@ public:
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
+  char gait_mark_label[16]{}; // hbf_mark's argument: hitb or anim from hitbox_vis (what looked wrong), may be empty
   gait_log_run_s gait_run[32]{}; // per player: merged updates not written yet
   char viewer_line[256]{}; // the viewer's rates as last written
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
@@ -392,13 +405,44 @@ public:
     }
   }
 
+  // hbf_view_clock 2: the bounds of `arrival` from the last frame of a packet of frames. A bound that contradicts the
+  // other one is left out: a lost packet looks like one that has not arrived yet
+  void measure_arrival(uint32_t ack, double now_clock)
+  {
+    const auto& had = packet_clock_times[ack % k_MaxHistory];
+    const auto& next = packet_clock_times[(ack + 1) % k_MaxHistory];
+
+    if (ack && had.first == ack)
+    {
+      const double after = now_clock - had.second;
+
+      if (!arrival_low_valid || after > arrival_low)
+      {
+        arrival_high = arrival_high_valid ? std::min(after, arrival_high + k_ArrivalRelax) : after;
+        arrival_high_valid = true;
+      }
+    }
+
+    if (next.first == ack + 1)
+    {
+      const double after = now_clock - next.second;
+
+      if (!arrival_high_valid || after < arrival_high)
+      {
+        arrival_low = arrival_low_valid ? std::max(after, arrival_low - k_ArrivalRelax) : after;
+        arrival_low_valid = true;
+      }
+    }
+  }
+
   // hbf_view_clock 2: runs the client's clock over the frames of the latest packet the way its engine does: each frame
   // adds its length; in the frame after one that received a packet the clock moves by the whole milliseconds it was
   // past that packet's time (at most 7.5), more than 0.1 s off it jumps to that time. The packet a frame had: the
-  // acknowledged one for the last frame of the packet, for the earlier ones the packets sent before them.
+  // acknowledged one for the last frame of the packet, for the earlier ones the packets sent `arrival` or more before
+  // them (until it is measured: the engine's latency + 1 ms). now_clock: sv.time when the packet of frames arrived.
   // The clock starts at the estimate; the first packet puts it within a millisecond of the client's, closer is not
   // possible: the client's clock under a millisecond does not show in anything it sends
-  void simulate_client_clock(uint32_t ack, double view_ahead, double rtt)
+  void simulate_client_clock(uint32_t ack, double view_ahead, double rtt, double now_clock)
   {
     renders_valid = view_lag_valid && client_frame_count > 0;
 
@@ -407,6 +451,11 @@ public:
       clock_frame.valid = false;
       return;
     }
+
+    measure_arrival(ack, now_clock);
+
+    const double arrival = arrival_low_valid && arrival_high_valid ? (arrival_low + arrival_high) * 0.5 : rtt + 0.001;
+    const double last_frame_time = frame_times[client_frame_count - 1];
 
     for (size_t i = 0; i < client_frame_count; i++)
     {
@@ -420,11 +469,13 @@ public:
       }
       else
       {
+        const double frame_clock = now_clock - (last_frame_time - frame_times[i]);
+
         for (uint32_t seq = packet + 1; int32_t(ack - seq) >= 0; seq++)
         {
-          const auto& sent = packet_times[seq % k_MaxHistory];
+          const auto& sent = packet_clock_times[seq % k_MaxHistory];
 
-          if (sent.first != seq || sent.second + rtt + 0.001 > frame_times[i])
+          if (sent.first != seq || frame_clock - sent.second < arrival)
             break;
 
           packet = seq;
@@ -845,7 +896,8 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
   if (phf_view_clock->value >= 2)
   {
     const double view_ahead = phf_lerp_packet->value ? host_client->next_messageinterval : 0.0;
-    processor.simulate_client_clock(host_client->netchan.incoming_acknowledged, view_ahead, std::max(0.0f, host_client->latency));
+    processor.simulate_client_clock(host_client->netchan.incoming_acknowledged, view_ahead, std::max(0.0f, host_client->latency),
+      api->GetServerTime());
   }
 
   // client rates for hbf_gait_log
@@ -1360,8 +1412,10 @@ void GaitLogViewer(int host_id)
   const int lerp_msec = host_client ? host_client->lastcmd.lerp_msec : 0;
   char line[sizeof(processor.viewer_line)];
 
-  snprintf(line, sizeof(line), "%s: fps %.0f (by msec %.0f), cmd %.0f/s, upd %.0f/s, lerp %d ms, clock lag %.0f ms | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s",
-    GaitLogName(host_id), processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates, lerp_msec, processor.view_lag * 1000.0,
+  const double arrival_ms = processor.arrival_low_valid && processor.arrival_high_valid ? (processor.arrival_low + processor.arrival_high) * 500.0 : -1.0;
+
+  snprintf(line, sizeof(line), "%s: fps %.0f (by msec %.0f), cmd %.0f/s, upd %.0f/s, lerp %d ms, clock lag %.0f ms, arrival %.0f ms | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s",
+    GaitLogName(host_id), processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates, lerp_msec, processor.view_lag * 1000.0, arrival_ms,
     processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
 
   if (!strcmp(line, processor.viewer_line))
@@ -1462,7 +1516,8 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   if (processor.gait_mark[player])
   {
     processor.gait_mark[player] = false;
-    snprintf(marked, sizeof(marked), "MARK (hbf_mark)%s%s", reason ? ", " : "", reason ? reason : "");
+    snprintf(marked, sizeof(marked), "MARK (hbf_mark%s%s)%s%s", processor.gait_mark_label[0] ? " " : "", processor.gait_mark_label,
+      reason ? ", " : "", reason ? reason : "");
     reason = marked;
     console = true;
   }
@@ -1499,8 +1554,8 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   GaitLogWrite(text, console);
 }
 
-// hbf_mark (client console command, with hbf_gait_log on): marks the moment the viewer sees a wrong hitbox,
-// the next update of every player he sees is logged with MARK
+// hbf_mark [label] (client console command, with hbf_gait_log on): marks the moment the viewer sees a wrong hitbox,
+// the next update of every player he sees is logged with MARK. hitbox_vis sends it with the label hitb or anim
 void ClientCommandPre(edict_t* pEntity)
 {
   if (!phf_gait_log->value || strcmp(CMD_ARGV(0), "hbf_mark"))
@@ -1510,11 +1565,16 @@ void ClientCommandPre(edict_t* pEntity)
 
   if (host_id >= 0 && host_id < 32)
   {
-    for (auto& mark : PlayerAnimProcessor[host_id].gait_mark)
+    auto& processor = PlayerAnimProcessor[host_id];
+
+    for (auto& mark : processor.gait_mark)
       mark = true;
 
+    snprintf(processor.gait_mark_label, sizeof(processor.gait_mark_label), "%s", CMD_ARGC() > 1 ? CMD_ARGV(1) : "");
+
     char text[160];
-    snprintf(text, sizeof(text), "[HBF %.3f] \"%s\": hbf_mark\n", gpGlobals->time, STRING(pEntity->v.netname));
+    snprintf(text, sizeof(text), "[HBF %.3f] \"%s\": hbf_mark%s%s\n", gpGlobals->time, STRING(pEntity->v.netname),
+      processor.gait_mark_label[0] ? " " : "", processor.gait_mark_label);
     GaitLogWrite(text, true);
   }
 

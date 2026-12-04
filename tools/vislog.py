@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Разбор hbf_vis.log (журнал hitbox_vis.asi).
 
-  python3 tools/vislog.py summary hbf_vis.log   строки clock и список окон (спавн, расхождение, hbf_vis_mark)
+  python3 tools/vislog.py summary hbf_vis.log   строки clock и список окон (спавн, расхождение, метки)
   python3 tools/vislog.py interp hbf_vis.log    рисует ли клиент по правилам движка: позиция каждого кадра
                                                 из истории позиций окна, на ex_interp позади своих часов
   python3 tools/vislog.py clock hbf_vis.log     часы клиента по правилу движка: длина кадра, в кадре после

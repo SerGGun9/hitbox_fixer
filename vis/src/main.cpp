@@ -344,16 +344,35 @@ void VisCompare(int player, const player_anim_params_s& server)
 	}
 }
 
-void VisMark()
+// hbf_mark_hitb / hbf_mark_anim: the frames before the key, labelled with what looked wrong (hitboxes or animation),
+// and hbf_mark with the same label to the server for hbf_gait.log
+void VisMark(const char* label)
 {
+	char reason[32];
+	snprintf(reason, sizeof(reason), "hbf_mark_%s", label);
+
 	for (int player = 0; player < 32; player++)
 	{
 		const auto& f = vis_players[player].frames[cls->netchan.outgoing_sequence & 63];
 		const auto& before = vis_players[player].frames[(cls->netchan.outgoing_sequence - 1) & 63];
 
 		if (f.seq == cls->netchan.outgoing_sequence || before.seq == cls->netchan.outgoing_sequence - 1)
-			VisDump(player, "hbf_vis_mark");
+			VisDump(player, reason);
 	}
+
+	char command[32];
+	snprintf(command, sizeof(command), "hbf_mark %s", label);
+	oEngine.pfnServerCmd(command);
+}
+
+void VisMarkHitboxes()
+{
+	VisMark("hitb");
+}
+
+void VisMarkAnimation()
+{
+	VisMark("anim");
 }
 
 void DrawString(int x, int y, float r, float g, float b, float a, DWORD alignment, const char* msg, ...)
@@ -918,7 +937,8 @@ void init_patchers()
 
 	oEngine.pfnRegisterVariable("hbf_debug_vis", "1.0", 0);
 	hbf_vis_log = oEngine.pfnRegisterVariable("hbf_vis_log", "1", 0);
-	oEngine.pfnAddCommand("hbf_vis_mark", VisMark);
+	oEngine.pfnAddCommand("hbf_mark_hitb", VisMarkHitboxes);
+	oEngine.pfnAddCommand("hbf_mark_anim", VisMarkAnimation);
 	size_t renderfinal_index;
 	if (g_pStudio->IsHardware())
 		renderfinal_index = 21;
