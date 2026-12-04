@@ -1,5 +1,5 @@
-# Summary of hbf_gait.log (hbf_gait_log 1/2): one line per logged gait update, repeated snapshots folded.
-# Usage: python3 tools/hbf_log_summary.py hbf_gait.log
+# Сводка hbf_gait.log (hbf_gait_log 1/2): по строке на каждое записанное обновление ног, повторяющиеся снимки свёрнуты.
+# Запуск: python3 tools/hbf_log_summary.py hbf_gait.log
 import re,sys
 L=open(sys.argv[1],encoding='latin-1').read().splitlines()
 i=0

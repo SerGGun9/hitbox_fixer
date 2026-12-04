@@ -1,5 +1,5 @@
-# Builds the Windows dll with zig (tools/zig-win32/build.sh), the same way as every fork release.
-# Every push to a branch: the zip as a workflow artifact. A tag (e.g. a new GitHub release): the zip goes into that release.
+# Собирает Windows-версию модуля через zig (tools/zig-win32/build.sh), так же, как собраны все релизы форка.
+# При каждом изменении в ветке: архив во вкладке Actions. При новом теге (например, новом релизе): архив прикрепляется к релизу.
 name: Build
 
 on:
@@ -19,7 +19,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # the version is counted from upstream's tag 2.0.3 (2.0.3.N = N commits after it)
+      # версия считается от тега оригинала 2.0.3 (2.0.3.N = N коммитов после него)
       - name: Fetch the base version tag
         run: git fetch --no-tags https://github.com/Garey27/hitbox_fixer.git 'refs/tags/2.0.3:refs/tags/2.0.3'
 

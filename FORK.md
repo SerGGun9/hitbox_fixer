@@ -1,67 +1,70 @@
-# Hitbox Fixer, serggun fork
+# Технические заметки форка
 
-Fork of [Garey27/hitbox_fixer](https://github.com/Garey27/hitbox_fixer) (branch `experimental`, commit `3238205`).
-The goal: the server hitbox of every player is where the shooter saw the model.
+Форк [Garey27/hitbox_fixer](https://github.com/Garey27/hitbox_fixer), ветка `experimental`, коммит `3238205`.
+Цель: серверный хитбокс каждого игрока стоит там, где стрелявший видел модель.
 
-Tested on Windows: ReHLDS 3.15.0.896-dev, ReGameDLL 5.30, Metamod-r 1.3.0.149, AMXX 1.10, ReAPI 5.29,
-YaPB bots, CS 1.6 client `steam_legacy` (build 8684). The commit messages explain every change in detail.
+Проверено на Windows: ReHLDS 3.15.0.896-dev, ReGameDLL 5.30, Metamod-r 1.3.0.149, AMXX 1.10, ReAPI 5.29,
+боты YaPB, клиент CS 1.6 `steam_legacy` (build 8684). Подробное объяснение каждой правки — в описаниях коммитов.
 
-## What changed
+**Linux:** версия модуля для Linux-сервера в форке не собиралась и не проверялась. Код для Linux остался от
+оригинала, но правки форка на нём не тестировались, поэтому работоспособность на Linux не гарантирована.
 
-| Version | Change |
+## Что изменено
+
+| Версия | Изменение |
 | --- | --- |
-| 2.0.3.2 | Legs (gait) turn per client frame from the usercmd durations, like the client, instead of once per packet. Needs ReHLDS (`SV_EstablishTimeBase` hook); plain HLDS keeps the old timing. |
-| 2.0.3.3 | MSVC vtable layout for the ReHLDS interfaces when built with a GNU-ABI compiler (zig/mingw). |
+| 2.0.3.2 | Ноги поворачиваются за корпусом на каждом кадре клиента (длительность кадров берётся из команд игрока), как в самой игре, а не раз в пакет. Нужен ReHLDS (перехват `SV_EstablishTimeBase`); на чистом HLDS остаётся старый расчёт. |
+| 2.0.3.3 | Правильный порядок функций в интерфейсах ReHLDS при сборке компилятором GNU-ABI (zig/mingw), как у MSVC. |
 | 2.0.3.4 | `hbf_gait_log`. |
-| 2.0.3.5 | Position interpolated on the packet send time and only on states really sent in the last 64 packets. |
-| 2.0.3.6 | Only players the packet carried go to the history (out of PVS / `EF_NODRAW` states hold leftovers of other entities); `hbf_mark`. |
-| 2.0.3.7 | The death pose (legs snap to the body) is decided on the sequence the client draws, not the newest one: no wrong turn speed after a respawn. |
-| 2.0.3.8-9 | hitbox_vis data rides inside the regular packet (a packet of its own took a sequence number: jerky interpolation, wrong ping). Only the hitbox bones, the player nearest the crosshair first, not counted toward the rate. |
-| 2.0.3.10 | Test switches `hbf_anim_drawn`, `hbf_lerp_shift`. |
-| 2.0.3.11 | The client views one update interval past the newest packet (measured with `hbf_lerp_shift`: best +10 ms at 101 upd/s, follows the update rate). |
-| 2.0.3.12 | Upper body frame from the player's own params (was taken from the last bone setup, another player); the 0.2 s blend out of the previous sequence really uses the old sequence at its last frame; animation clock = the same moment as the position. |
+| 2.0.3.5 | Позиция интерполируется по времени отправки пакетов и только по состояниям, которые реально ушли в последних 64 пакетах. |
+| 2.0.3.6 | В историю попадают только игроки, которых пакет действительно нёс: у игроков вне видимости или с `EF_NODRAW` в состоянии лежат остатки чужих сущностей. Добавлен `hbf_mark`. |
+| 2.0.3.7 | Поза смерти (ноги встают по корпусу) определяется по анимации, которую рисует клиент, а не по самой свежей: после респавна нет неверной скорости поворота ног. |
+| 2.0.3.8–9 | Данные для hitbox_vis идут внутри обычного пакета. Отдельный пакет занимал номер последовательности: интерполяция дёргалась, пинг считался неверно. Передаются только кости хитбоксов, первым — игрок ближе к прицелу, в rate не считаются. |
+| 2.0.3.10 | Тестовые переключатели `hbf_anim_drawn`, `hbf_lerp_shift`. |
+| 2.0.3.11 | Клиент видит картинку на один интервал между пакетами позже последнего пакета. Измерено через `hbf_lerp_shift`: лучше всего +10 мс при 101 обновлении в секунду, поправка следует за `cl_updaterate`. |
+| 2.0.3.12 | Кадр анимации верхней части тела берётся у самого игрока (раньше — у того, чьи кости считались последними, то есть у другого игрока). Плавный переход между анимациями (0,2 с) действительно идёт от старой анимации с её последнего кадра. Время анимации совпадает с моментом, по которому берётся позиция. |
+| 2.0.3.13+ | Документация, сборка на GitHub, `RETURN_META` в `StartFramePost` (как в оригинале, коммит `94ca4ac`). Код модуля в игре не меняется. |
 
-## Cvars (`dist/hbf.cfg`, can be changed at runtime)
+## Настройки
 
-| Cvar | Default | Meaning |
-| --- | --- | --- |
-| `hbf_enabled` | 1 | The fix itself. |
-| `hbf_gait_clientframes` | 1 | Legs per client frame (ReHLDS only). 0 = original timing. |
-| `hbf_lerp_packet` | 1 | View time = newest packet + one update interval. 0 = old timing. |
-| `hbf_debug` | 0 | Data for hitbox_vis.asi: 1 = params, 2 = hitboxes. Testing only. |
-| `hbf_gait_log` | 0 | Gait events to `hbf_gait.log` next to the plugin; 2 = plus a snapshot every second. Testing only. |
-| `hbf_anim_drawn` | 0 | Test: 1 = animation from the drawn state (tested worse, the client uses the newest). |
-| `hbf_lerp_shift` | 0 | Test: shifts the view time by N ms. Changes the real hit registration, keep 0. |
-
-Client command `hbf_mark` (with `hbf_gait_log` on) marks the moment in the log. Bind it together with a screenshot:
-`bind F6 "hbf_mark; snapshot"`. The log keeps the events before the mark, so pressing a bit late is fine.
+Список и описание — в [README](README.md#настройки) и в `dist/hbf.cfg`.
 
 ## hitbox_vis.asi
 
-Debug only, the hit registration does not depend on it. Red = the server hitbox for the client's view at the command
-the server answered last; green = the client's own hitbox at that command (history, so it lags the model by about the ping).
-Red and green are the comparison that matters. With several players only the one nearest the crosshair fits into the packet.
+Только для отладки, регистрация попаданий от него не зависит. Красный — серверный хитбокс для того, что игрок
+видел в момент команды, на которую сервер ответил последней. Зелёный — хитбокс самого клиента в тот же момент
+(из истории, поэтому он отстаёт от модели примерно на пинг). Сравнивать нужно красный с зелёным. При нескольких
+игроках в пакет помещаются полные данные только для того, кто ближе к прицелу.
 
-## How it was tested
+`dist/vis/hitbox_vis.asi` — бинарный файл из оригинала, кладётся в архив релиза.
 
-1. Standing bot, spawns: red on green (`hbf_mark` on every crooked spawn, log + screenshot).
-2. Running bot seen from the side: tuned `hbf_lerp_shift` until red lay on green, then checked 101/60/30 upd/s and `ex_interp` 0.1/0.05.
-3. Animation changes (crouch, jump, shooting, reload, plant): red changes pose together with green.
+## Как тестировали
 
-## Known limits and open points
+1. Стоящий бот и спавны: красный на зелёном. На каждом кривом спавне — `hbf_mark`, лог и скриншот.
+2. Бегущий бот сбоку: подбирали `hbf_lerp_shift`, пока красный не лёг на зелёный, затем проверка при
+   101/60/30 обновлениях в секунду и `ex_interp` 0.1/0.05.
+3. Смена анимаций (присел, прыжок, стрельба, перезарядка, установка бомбы): красный меняет позу вместе с зелёным.
 
-- Legs can differ by 1-2 degrees after a turn: the client turns them by its exact frame time, the server knows it in whole ms.
-- Server pause: the world is frozen and commands are cleared (no shooting); the client keeps animating, so green moves and red does not.
-  After unpause they should match again within a second; if not, mark it.
-- Rare: a crooked spawn or legs not reaching the angle after crouch + turn (2-3 per hour of tests). Catch with `hbf_gait_log 1` + `hbf_mark`.
-- Not fixable server-side: packet loss (client extrapolates), ping above `sv_maxunlag`, client hitches.
+## Известные ограничения и открытые вопросы
 
-## Build
+- Ноги после поворота могут расходиться на 1–2°: клиент поворачивает их по точной длине кадра, сервер знает её
+  только с точностью до миллисекунды.
+- Пауза сервера: мир стоит, команды обнуляются (стрелять нельзя), а клиент продолжает анимировать модель, поэтому
+  зелёный двигается, а красный нет. После снятия паузы они должны сойтись за секунду; если нет — пометить.
+- Редко: кривой спавн или ноги не доворачиваются после «присел и развернулся» (2–3 раза за час тестов).
+  Ловить через `hbf_gait_log 1` + `hbf_mark`.
+- Хитбоксы не игроков (в CS — заложники) модуль не трогает, как и оригинал (TODO оригинала).
+- На сервере не исправить: потерю пакетов (клиент угадывает положение наперёд), пинг выше `sv_maxunlag`,
+  фризы клиента.
 
-Linux, for Windows: `pip install ziglang`, cmake, ninja, then `tools/zig-win32/build.sh` -> `build-win32/bin/hitbox_fix_mm_i386.dll`.
-Rename it to the name metamod's plugins.ini uses. `.github/workflows/build.yml` runs the same build on GitHub
-(artifact per push to any branch, zip attached to a release on a tag). MSVC builds were not checked: upstream code fails
-on the current MSVC (`__builtin_bswap*` in `include/cssdk/common/mathlib.h`).
-`dist/vis/hitbox_vis.asi` is the upstream visualizer binary, shipped in the release zip.
+## Сборка
 
-`tools/hbf_log_summary.py hbf_gait.log` prints one line per logged gait update.
+Собирается **Windows-версия** модуля (`hitbox_fix_mm.dll`), на компьютере с Linux: `pip install ziglang`, cmake,
+ninja, затем `tools/zig-win32/build.sh` → `build-win32/bin/hitbox_fix_mm_i386.dll` (переименовать под имя
+из `plugins.ini`). Этот способ проверен: им собраны все релизы форка.
+
+`.github/workflows/build.yml` делает ту же сборку на GitHub: архив во вкладке Actions при каждом изменении,
+прикрепление к релизу при новом теге. Сборка через MSVC не проверялась: код оригинала не собирается на текущем
+MSVC (`__builtin_bswap*` в `include/cssdk/common/mathlib.h`).
+
+`tools/hbf_log_summary.py hbf_gait.log` — сводка лога ног, по строке на каждое записанное обновление.

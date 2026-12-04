@@ -1,4 +1,4 @@
-# 32-bit Windows (GNU ABI) with zig: pip install ziglang
+# 32-битная Windows (GNU ABI) через zig: pip install ziglang
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86)
 set(CMAKE_C_COMPILER ${CMAKE_CURRENT_LIST_DIR}/zcc)
