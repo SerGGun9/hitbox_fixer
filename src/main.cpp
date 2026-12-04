@@ -10,7 +10,6 @@
 cvar_t* sv_unlag;
 cvar_t* sv_maxunlag;
 cvar_t* sv_unlagpush;
-cvar_t* sv_maxvelocity;
 cvar_t hf_hitbox_fix = { "hbf_enabled", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t hf_debug = { "hbf_debug", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_debug;
@@ -22,8 +21,6 @@ cvar_t hf_lerp_shift = { "hbf_lerp_shift", "0", FCVAR_SERVER | FCVAR_PROTECTED, 
 cvar_t* phf_lerp_shift;
 cvar_t hf_lerp_packet = { "hbf_lerp_packet", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t* phf_lerp_packet;
-cvar_t hf_gait_extrap = { "hbf_gait_extrap", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
-cvar_t* phf_gait_extrap;
 cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_gait_log;
 char g_GaitLogPath[MAX_PATH];
@@ -154,8 +151,6 @@ public:
   uint32_t gait_packet[32]{}; // per player: packet whose frames already drove its gait
   float gait_prev_yaw[32]{}; // per player: yaw at the end of the previous gait update
   bool gait_prev_yaw_valid[32]{};
-  bool gait_overshot[32]{}; // per player: the last gait update ended past the new origin (hbf_gait_extrap)
-  bool newest_nointerp[32]{}; // per player: the client does not interpolate into its newest acknowledged state
 
   // hbf_gait_log: the host's client rates, measured over one-second windows
   double rate_window_start = 0;
@@ -233,8 +228,6 @@ public:
 
     if (!to_lerp)
       return false;
-
-    newest_nointerp[id] = to_lerp->nointerp;
 
     // position and angles like the client renders them: lerp_msec behind, between the two received
     // states around that moment, on the time the packets were sent (the player's own animtime may stall)
@@ -370,13 +363,10 @@ struct gait_frames_s
   mstudioseqdesc_t* seqdesc; // gait sequence, set by StudioProcessGait
   int host_id; // for hbf_gait_log
   int player_id;
-  bool can_overshoot; // hbf_gait_extrap: the client's view may run past a jump to the new origin
-  bool overshot; // set by the replay: this update ended past the new origin
 };
 gait_frames_s* g_gait_frames = nullptr;
 
 constexpr int k_ObsInEye = 4; // OBS_IN_EYE
-constexpr float k_ClientExtrapolation = 0.2f; // the client draws up to ex_extrapmax (1.2) of the last update step
 
 // remembers how long each client frame of this packet lasted: every usercmd is one client frame
 void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup, int numcmds)
@@ -582,9 +572,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
   cl_interptime = _host_client->lastcmd.lerp_msec / 1000.0f;
 
-  // with ex_interp under 1.5 update intervals the client often draws past the newest update (extrapolation)
-  const bool client_extrapolates = cl_interptime < _host_client->next_messageinterval * 1.5;
-
   if (cl_interptime > 0.1)
     cl_interptime = 0.1f;
 
@@ -636,11 +623,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         gait.frames = processor.client_frames;
         gait.count = processor.client_frame_count;
         processor.gait_packet[client_id] = processor.client_frames_packet;
-
-        // a jump is drawn past only when it is interpolated: the player was shown before and the client does not
-        // reset into the new state; the walk back after an overshoot is not a jump of its own
-        gait.can_overshoot = phf_gait_extrap->value && client_extrapolates && gait.has_prev_yaw &&
-          !processor.newest_nointerp[client_id] && !processor.gait_overshot[client_id];
       }
       g_gait_frames = &gait;
     }
@@ -651,7 +633,6 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     {
       processor.gait_prev_yaw[client_id] = params.angles[1];
       processor.gait_prev_yaw_valid[client_id] = true;
-      processor.gait_overshot[client_id] = gait.overshot;
     }
     player_params[client_id] = params;
 
@@ -816,7 +797,6 @@ struct gait_log_stats_s
   float min_dt;
   float max_dt;
   float max_speed;
-  bool overshot;
 };
 
 void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait, const gait_log_stats_s& stats)
@@ -832,10 +812,8 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
 
   processor.gait_was_moving[player] = walking;
 
-  if (processor.gait_overshot[player])
-    reason = "walks back to the jump target (hbf_gait_extrap)";
-  else if (moved > 64)
-    reason = stats.overshot ? "teleport (spawn), the client view runs past it (hbf_gait_extrap)" : "teleport (spawn)";
+  if (moved > 64)
+    reason = "teleport (spawn)";
   else if (stats.long_frames)
     reason = "client frame of 0.25 s or longer: legs jump to the body";
   else if (walking && moved < 0.25f)
@@ -927,7 +905,7 @@ void ClientCommandPre(edict_t* pEntity)
 }
 
 // the gait as the client saw it: one step per client frame of the host, origin and yaw moved evenly across them
-void StudioEstimateGaitClientFrames(player_anim_params_s& params, gait_frames_s& gait)
+void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_frames_s& gait)
 {
   float total = 0;
 
@@ -941,16 +919,7 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, gait_frames_s&
     return;
   }
   const Vector start = params.m_prevgaitorigin;
-  Vector delta = params.origin - start;
-
-  // hbf_gait_extrap: without interpolation slack the client draws a jump (respawn or teleport without
-  // EF_NOINTERP) up to ex_extrapmax (1.2) past the new origin and comes back with the next update, so its
-  // last leg step goes backward. This update ends past the new origin, the next one walks back to it
-  const float max_velocity = sv_maxvelocity ? sv_maxvelocity->value : 2000.0f;
-  gait.overshot = gait.can_overshoot && delta.Length() > 2.0f * max_velocity * total;
-
-  if (gait.overshot)
-    delta = delta * (1.0f + k_ClientExtrapolation);
+  const Vector delta = params.origin - start;
   const float end_yaw = params.angles[1];
   float yaw_delta = 0;
 
@@ -967,7 +936,7 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, gait_frames_s&
   const float start_yaw = end_yaw - yaw_delta;
   float elapsed = 0;
   float movement = 0;
-  gait_log_stats_s stats{ params.gaityaw, params.m_flYawModifier, start, delta, 0, 0, 0, 1.0f, 0.0f, 0.0f, gait.overshot };
+  gait_log_stats_s stats{ params.gaityaw, params.m_flYawModifier, start, delta, 0, 0, 0, 1.0f, 0.0f, 0.0f };
 
   for (size_t i = 0; i < gait.count; i++)
   {
@@ -1808,7 +1777,6 @@ bool OnMetaAttach()
   sv_unlag = g_engfuncs.pfnCVarGetPointer("sv_unlag");
   sv_maxunlag = g_engfuncs.pfnCVarGetPointer("sv_maxunlag");
   sv_unlagpush = g_engfuncs.pfnCVarGetPointer("sv_unlagpush");
-  sv_maxvelocity = g_engfuncs.pfnCVarGetPointer("sv_maxvelocity");
 
 
   CVAR_REGISTER(&hf_hitbox_fix);
@@ -1817,7 +1785,6 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_anim_drawn);
   CVAR_REGISTER(&hf_lerp_shift);
   CVAR_REGISTER(&hf_lerp_packet);
-  CVAR_REGISTER(&hf_gait_extrap);
   CVAR_REGISTER(&hf_gait_log);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
@@ -1826,7 +1793,6 @@ bool OnMetaAttach()
   phf_anim_drawn = CVAR_GET_POINTER(hf_anim_drawn.name);
   phf_lerp_shift = CVAR_GET_POINTER(hf_lerp_shift.name);
   phf_lerp_packet = CVAR_GET_POINTER(hf_lerp_packet.name);
-  phf_gait_extrap = CVAR_GET_POINTER(hf_gait_extrap.name);
   phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
