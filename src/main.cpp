@@ -174,9 +174,7 @@ public:
   static inline constexpr float k_ExtrapMax = 1.2f; // ex_extrapmax: the client draws up to 1.2 of the last step
   std::array<std::pair<uint32_t, float>, k_MaxHistory> packet_times{}; // outgoing sequence -> server time it was sent
   uint32_t frames_ack = 0; // the newest packet the client had when it sent the frames of the latest packet
-  double frame_times[k_MaxClientFrames]{}; // server time of each of those frames, on the smoothed frame clock
-  double frame_clock = 0; // server time of the latest client frame
-  bool frame_clock_valid = false;
+  double frame_times[k_MaxClientFrames]{}; // server time of each of those frames
   double frame_mean_ms = 0; // mean msec of the client's frames
   double frame_spread_ms = 0; // mean distance of msec from it
   double frame_phase_ms = 0.5; // how far the client's clock was past its last whole millisecond, estimated
@@ -267,9 +265,8 @@ public:
   }
 
   // hbf_view_clock: calibrates the view clock with one packet of frames. The client sent it after its last frame,
-  // the earlier frames were drawn their lengths before. The parse time jumps with the server frames and the network,
-  // the client's own clock runs evenly: the frame clock follows the parse time slowly along the frame lengths
-  // (frames of changing length: the parse time itself).
+  // the earlier frames were drawn their lengths before. (Smoothing these times along the frame lengths, 2.0.3.33,
+  // put the leg animation out of phase with the client after pushes: the parse time itself fits better.)
   // The view clock runs with it at a mean offset such that the mean view stays where hbf_lerp_packet measured it
   // (the newest packet the client had - lerp + one update interval)
   void calibrate_view_clock(double now, uint32_t ack)
@@ -282,16 +279,6 @@ public:
     {
       frame_times[i] = now - later;
       later += clamp<float>(client_frames[i], 0.0f, 1.0f);
-    }
-
-    for (size_t i = 0; i < client_frame_count; i++)
-    {
-      const double expected = frame_clock + clamp<float>(client_frames[i], 0.0f, 1.0f);
-      const double error = frame_times[i] - expected;
-
-      frame_clock = frame_clock_valid && frame_steady && fabs(error) < 0.1 ? expected + error * 0.05 : frame_times[i];
-      frame_clock_valid = true;
-      frame_times[i] = frame_clock;
     }
 
     const auto& sent = packet_times[ack % k_MaxHistory];
@@ -1125,24 +1112,30 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
 
   processor.gait_was_moving[player] = walking;
 
+  // hbf_gait_log 2: every step of a moving player on its own line
+  const bool steps = phf_gait_log->value >= 2;
+
   if (moved > 64)
     reason = "teleport (spawn)";
   else if (stats.long_frames)
     reason = "client frame of 0.25 s or longer: legs jump to the body";
-  else if (walking && moved < 0.25f)
-    reason = "MICRO-MOVE COUNTED AS WALKING";
-  else if (walking != was_walking)
-    reason = walking ? "starts walking" : "stops walking";
   else if (params.m_flYawModifier != stats.turn_speed_before)
     reason = "legs turn speed changed";
+  else if (steps && walking && moved < 0.25f)
+    reason = "MICRO-MOVE COUNTED AS WALKING";
+  else if (steps && walking != was_walking)
+    reason = walking ? "starts walking" : "stops walking";
 
-  // merged into one line: a standing player turns the legs to the body or sinks in place, or a dead one
+  // merged into one line: a moving player (hbf_gait_log 1), a standing one turns the legs to the body or sinks
+  // in place, or a dead one
   const char* merge = nullptr;
 
   if (!processor.gait_mark[player])
   {
     if (params.render_sequence > 100)
       merge = "dead";
+    else if (!reason && !steps && (walking || was_walking))
+      merge = "moving";
     else if (!reason && !walking && (moved > 0 || legs_turn != 0))
       merge = "standing";
   }
@@ -1202,6 +1195,11 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   char turn[48] = "";
   char long_frames[24] = "";
 
+  // time between the newest packet the client had and the one before it: a late packet makes the client draw ahead
+  const auto& newest = processor.packet_times[processor.frames_ack % AnimProcessor::k_MaxHistory];
+  const auto& before = processor.packet_times[(processor.frames_ack - 1) % AnimProcessor::k_MaxHistory];
+  const float packet_gap = newest.first == processor.frames_ack && before.first + 1 == processor.frames_ack ? newest.second - before.second : 0.0f;
+
   if (params.m_flYawModifier != stats.turn_speed_before)
     snprintf(turn, sizeof(turn), " turn %.2f->%.2f", stats.turn_speed_before, params.m_flYawModifier);
 
@@ -1211,12 +1209,12 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   char text[512];
   snprintf(text, sizeof(text),
     "[%.3f] %s>%s %s | legs %.1f->%.1f body %.1f tw %.1f%s | fr %d (%.0f-%.0f ms) walk %d%s max %.0f u/s"
-    " | moved %.3f (%.3f %.3f %.3f) to (%.2f %.2f %.2f) | view %+.1f ms | seq %d/%d gf %.2f\n",
+    " | moved %.3f (%.3f %.3f %.3f) to (%.2f %.2f %.2f) | view %+.1f ms gap %.1f ms | seq %d/%d gf %.2f\n",
     time, GaitLogName(gait.host_id), GaitLogName(player), reason,
     stats.legs_before, params.gaityaw, params.angles[1], twist, turn,
     stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, long_frames, stats.max_speed,
     moved, stats.delta.x, stats.delta.y, stats.delta.z, end.x, end.y, end.z,
-    processor.view_past_newest[player] * 1000.0f, params.sequence, params.render_sequence, params.gaitframe);
+    processor.view_past_newest[player] * 1000.0f, packet_gap * 1000.0f, params.sequence, params.render_sequence, params.gaitframe);
 
   GaitLogWrite(text, console);
 }
