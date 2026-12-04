@@ -167,6 +167,14 @@ public:
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
+  // hbf_debug 2 while the engine checks the hitboxes itself (hbf_enabled 0, or no lag compensation for this
+  // client): per player, the bones the engine checked this client's latest command against
+  struct EngineBones
+  {
+    size_t num_bones;
+    float bones[MAXSTUDIOBONES][3][4];
+  };
+  std::vector<EngineBones> engine_bones;
   void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
   {
     // a player the packet does not carry (out of PVS, EF_NODRAW): its state holds leftovers of another entity
@@ -516,6 +524,104 @@ void VectorMA(const vec_t* veca, float scale, const vec_t* vecm, vec_t* out)
   out[1] = scale * vecm[1] + veca[1];
   out[2] = scale * vecm[2] + veca[2];
 }
+// the module sets the hitboxes for this client's commands: it is on and the engine's lag compensation runs for the client
+bool HitboxFixActive(const client_t* client)
+{
+  return phf_hitbox_fix->value && MDLL_AllowLagCompensation() && sv_unlag->value != 0.0f && client->lw && client->lc;
+}
+
+// hitbox_vis reads only the bones the hitboxes hang on and skips hitbox 20 (shield): those are copied from src
+// (zeros without src), the rest stay zero and compress to nearly nothing. Returns the bone count to send.
+size_t CopyHitboxBones(model_t* model, const float (*src)[MAXSTUDIOBONES][3][4], float (&dst)[MAXSTUDIOBONES][3][4])
+{
+  memset(dst, 0, sizeof(dst));
+  auto pstudiohdr = model ? (studiohdr_t*)IEngineStudio.Mod_Extradata(model) : nullptr;
+  if (!pstudiohdr)
+    return 0;
+
+  size_t num_bones = 0;
+  auto pbbox = (mstudiobbox_t*)((byte*)pstudiohdr + pstudiohdr->hitboxindex);
+  for (int hitbox = 0; hitbox < pstudiohdr->numhitboxes; hitbox++)
+  {
+    const int bone = pbbox[hitbox].bone;
+    if (hitbox == 20 || bone < 0 || bone >= pstudiohdr->numbones || bone >= MAXSTUDIOBONES)
+      continue;
+
+    if (src)
+      memcpy(dst[bone], (*src)[bone], sizeof(dst[bone]));
+    num_bones = std::max(num_bones, size_t(bone + 1));
+  }
+  return num_bones;
+}
+
+// R_StudioPlayerBlend of the engine: a trace puts the player's pitch into the blend
+void EngineStudioPlayerBlend(const mstudioseqdesc_t* pseqdesc, int* pBlend, float* pPitch)
+{
+  *pBlend = (int)(*pPitch * 3.0);
+  if (*pBlend < pseqdesc->blendstart[0])
+  {
+    *pBlend = 0;
+    *pPitch -= (float)(pseqdesc->blendstart[0] / 3.0);
+  }
+  else if (*pBlend <= pseqdesc->blendend[0])
+  {
+    float blendDiff = pseqdesc->blendend[0] - pseqdesc->blendstart[0];
+    if (blendDiff >= 0.1)
+    {
+      *pBlend = (int)((*pBlend - pseqdesc->blendstart[0]) * 255.0 / blendDiff);
+      *pPitch = 0;
+    }
+    else
+    {
+      *pBlend = 127;
+      *pPitch = 0;
+    }
+  }
+  else
+  {
+    *pBlend = 255;
+    *pPitch = (float)(*pPitch - pseqdesc->blendend[0] / 3.0);
+  }
+}
+
+// hbf_debug 2 without the module's hitboxes: the bones of every player as a trace of this command finds them.
+// SV_SetupMove has already moved the players back for the client's lag compensation (if it runs for it), the
+// animation is the server's own; the pose and the bone setup repeat SV_HullForStudioModel / R_StudioHull for a client.
+void CaptureEngineHitboxes(int host_id)
+{
+  auto& processor = PlayerAnimProcessor[host_id];
+  processor.engine_bones.resize(MAX_CLIENTS);
+
+  for (int i = 0; i < api->GetMaxClients(); i++)
+  {
+    auto& captured = processor.engine_bones[i];
+    captured.num_bones = 0;
+
+    auto cl = api->GetClient(i);
+    if (i == host_id || !cl || !cl->active)
+      continue;
+
+    const edict_t* ed = cl->edict;
+    auto model = api->GetModel(ed->v.modelindex);
+    auto pstudiohdr = model ? (studiohdr_t*)IEngineStudio.Mod_Extradata(model) : nullptr;
+    if (!pstudiohdr || ed->v.sequence < 0 || ed->v.sequence >= pstudiohdr->numseq)
+      continue;
+
+    auto pseqdesc = (mstudioseqdesc_t*)((byte*)pstudiohdr + pstudiohdr->seqindex) + ed->v.sequence;
+    vec3_t angles = ed->v.angles;
+    int blend;
+    EngineStudioPlayerBlend(pseqdesc, &blend, &angles[0]);
+
+    byte controller[4] = { 0x7F, 0x7F, 0x7F, 0x7F };
+    byte blending[2] = { (byte)blend, 0 };
+    vec3_t bone_angles = angles;
+    bone_angles[0] = -angles[0]; // the pitch goes to the bones the other way round (R_StudioHull)
+
+    orig_interface.SV_StudioSetupBones(model, ed->v.frame, ed->v.sequence, bone_angles, ed->v.origin, controller, blending, -1, ed);
+    captured.num_bones = CopyHitboxBones(model, g_pBoneTransform, captured.bones);
+  }
+}
+
 void (PlayerPreThinkPre)(edict_t* pEntity)
 {
   auto host_id = ENTINDEX(pEntity) - 1;
@@ -534,6 +640,9 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
   nofind = 1;
   if (_host_client->fakeclient)
     RETURN_META(MRES_IGNORED);
+
+  if (PlayerAnimProcessor[host_id].can_debug && phf_debug->value == 2 && !HitboxFixActive(_host_client))
+    CaptureEngineHitboxes(host_id);
 
   if (!MDLL_AllowLagCompensation() || sv_unlag->value == 0.0f || !_host_client->lw || !_host_client->lc)
   {
@@ -1607,6 +1716,8 @@ void (SendDebugInfo)(size_t player_index)
     return;
 
   const bool full_info = phf_debug->value == 2;
+  // hbf_enabled 0 or no lag compensation: the engine checks the hitboxes itself, show those (vanilla)
+  const bool engine_hitboxes = !HitboxFixActive(host_plr);
 
   const edict_t* host = host_plr->edict;
   const Vector eye = host->v.origin + host->v.view_ofs;
@@ -1637,17 +1748,20 @@ void (SendDebugInfo)(size_t player_index)
     if (!full_info)
       continue;
 
-    if (!MDLL_AllowLagCompensation() || sv_unlag->value == 0.0f || !host_plr->lw || !host_plr->lc)
+    auto model = api->GetModel(dst_plr->edict->v.modelindex);
+
+    if (engine_hitboxes)
     {
-      nofind = 1;
-    }
-    else
-    {
-      nofind = 0;
+      // captured in this client's latest command; none yet (just switched): zeroed, no hitbox drawn
+      const bool captured = size_t(i) < processor.engine_bones.size() && processor.engine_bones[i].num_bones;
+      players.back().num_bones = captured
+        ? CopyHitboxBones(model, &processor.engine_bones[i].bones, bones[i])
+        : CopyHitboxBones(model, nullptr, bones[i]);
+      continue;
     }
 
     // the bones as this client's lag compensation sees the player
-    auto model = api->GetModel(dst_plr->edict->v.modelindex);
+    nofind = 0;
     const auto saved_params = player_params[i];
     player_params[i] = processor.processed_params[i];
 
@@ -1665,19 +1779,7 @@ void (SendDebugInfo)(size_t player_index)
     player_params[i] = saved_params;
     nofind = 1;
 
-    // hitbox_vis reads only the hitbox bones and skips hitbox 20 (shield): the other bones go as zeros, which compress to nearly nothing
-    auto pstudiohdr = (studiohdr_t*)IEngineStudio.Mod_Extradata(model);
-    auto pbbox = (mstudiobbox_t*)((byte*)pstudiohdr + pstudiohdr->hitboxindex);
-    memset(bones[i], 0, sizeof(bones[i]));
-    for (int hitbox = 0; hitbox < pstudiohdr->numhitboxes; hitbox++)
-    {
-      const int bone = pbbox[hitbox].bone;
-      if (hitbox == 20 || bone < 0 || bone >= pstudiohdr->numbones || bone >= MAXSTUDIOBONES)
-        continue;
-
-      memcpy(bones[i][bone], (*g_pBoneTransform)[bone], sizeof(bones[i][bone]));
-      players.back().num_bones = std::max(players.back().num_bones, size_t(bone + 1));
-    }
+    players.back().num_bones = CopyHitboxBones(model, g_pBoneTransform, bones[i]);
   }
 
   if (players.empty())
@@ -1704,15 +1806,10 @@ void (SendDebugInfo)(size_t player_index)
     for (size_t n = 0; n < players.size(); n++)
     {
       const auto& player = players[n];
-      if (n < kept)
-      {
-        processor.processed_params[player.id].pack_params(player.id, buffer, &bones[player.id], player.num_bones);
-      }
-      else
-      {
-        player_anim_params_s no_params{};
-        no_params.pack_params(player.id, buffer, &no_bones, player.num_bones);
-      }
+      // the module's params mean nothing for the engine's hitboxes: zeros in the text of hitbox_vis
+      player_anim_params_s no_params{};
+      auto& params = n < kept && !engine_hitboxes ? processor.processed_params[player.id] : no_params;
+      params.pack_params(player.id, buffer, n < kept ? &bones[player.id] : &no_bones, player.num_bones);
     }
     // End of players loop
     buffer.PutUnsignedChar(0xff);
