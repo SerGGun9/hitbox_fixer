@@ -14,6 +14,7 @@ permissions:
 jobs:
   windows:
     runs-on: ubuntu-24.04
+    needs: vis
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,13 +37,18 @@ jobs:
       - name: Build
         run: tools/zig-win32/build.sh build-win32
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: hitbox_vis
+          path: vis-build
+
       - name: Package
         run: |
           version=$(git describe --tags --match 2.0.3 | sed -E 's/-([0-9]+)-g.*/.\1/')
           mkdir -p pkg/addons/hitboxfixer pkg/vis
           cp build-win32/bin/hitbox_fix_mm_i386.dll pkg/addons/hitboxfixer/hitbox_fix_mm.dll
           cp dist/hbf.cfg pkg/addons/hitboxfixer/
-          cp dist/vis/hitbox_vis.asi pkg/vis/
+          cp vis-build/hitbox_vis.asi pkg/vis/
           (cd pkg && zip -r ../hitbox_fix-bin-$version.zip addons vis)
           echo "ZIP=hitbox_fix-bin-$version.zip" >> "$GITHUB_ENV"
 
@@ -57,7 +63,7 @@ jobs:
         with:
           files: ${{ env.ZIP }}
 
-  # клиентский hitbox_vis.asi собирается только MSVC (Windows): архив hitbox_vis во вкладке Actions
+  # клиентский hitbox_vis.asi собирается только MSVC (Windows), в архив релиза его кладёт задача windows
   vis:
     runs-on: windows-2022
     steps:

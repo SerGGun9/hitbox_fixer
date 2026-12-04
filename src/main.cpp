@@ -21,7 +21,7 @@ cvar_t hf_lerp_shift = { "hbf_lerp_shift", "0", FCVAR_SERVER | FCVAR_PROTECTED, 
 cvar_t* phf_lerp_shift;
 cvar_t hf_lerp_packet = { "hbf_lerp_packet", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t* phf_lerp_packet;
-cvar_t hf_view_clock = { "hbf_view_clock", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
+cvar_t hf_view_clock = { "hbf_view_clock", "2", FCVAR_SERVER | FCVAR_PROTECTED, 2.0f, NULL };
 cvar_t* phf_view_clock;
 cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_gait_log;
@@ -165,6 +165,21 @@ public:
   player_anim_params_s processed_params[32];
   bool last_sent[32]{}; // per player: the latest packet carried it
 
+  // hbf_view_clock 2: the client's position history of each player, as its engine keeps it: an entry each time a
+  // packet brings a new animtime (sent in whole hundredths of a second), at that time; a player that reappears in
+  // the packets starts a new history
+  struct client_entry_s
+  {
+    uint32_t seq; // packet that brought it
+    double time;
+    Vector origin;
+    Vector angles;
+    bool restart; // the history starts here
+  };
+  std::array<std::array<client_entry_s, k_MaxHistory>, 32> entries{};
+  uint32_t entry_count[32]{};
+  int last_anim_cs[32]{};
+
   // durations of the client frames (seconds, oldest first) the host sent in its latest packet
   static inline constexpr size_t k_MaxClientFrames = 96;
   float client_frames[k_MaxClientFrames]{};
@@ -185,6 +200,21 @@ public:
   double view_lag = 0; // mean of (frame time - send time of the newest packet the client had), seconds
   bool view_lag_valid = false;
   float view_past_newest[32]{}; // hbf_gait_log: per player, view time of the last frame minus the newest packet it had
+
+  // hbf_view_clock 2: the client's clock (cl.time) frame by frame, and for every frame of the latest packet the
+  // picture its command was aimed at: the one the client drew in the frame before
+  struct client_render_s
+  {
+    double time; // cl.time
+    uint32_t packet; // newest packet the client had
+    float length; // seconds, the frame's clock step
+    bool valid;
+  };
+  client_render_s renders[k_MaxClientFrames]{};
+  client_render_s clock_frame{}; // the latest frame
+  bool clock_correct = false; // the latest frame got a packet: the next one moves the clock by whole milliseconds
+  double clock_correction = 0;
+  bool renders_valid = false; // every frame of the latest packet has its picture
   float gait_prev_yaw[32]{}; // per player: yaw at the end of the previous gait update
   bool gait_prev_yaw_valid[32]{};
 
@@ -197,6 +227,7 @@ public:
   float fps_by_msec = 0; // client frames per second of their own durations (differs if the client rounds msec)
   float packets_per_sec = 0;
   char cvar_values[4][16]{}; // fps_max, cl_updaterate, cl_cmdrate, ex_interp
+  float ex_interp = 0; // the client draws players ex_interp behind its clock (0: not known yet)
   double next_cvar_query = 0;
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
@@ -237,8 +268,17 @@ public:
     params.blending[0] = state->blending[0];
     params.blending[1] = state->blending[1];
     params.sendtime = gpGlobals->time;
+    params.anim_cs = int(double(state->animtime) * 100.0);
+
     // the client starts a player that reappears in the packets from this state, without interpolation
     params.nointerp = (state->effects & EF_NOINTERP) || !last_sent[id];
+
+    if (!last_sent[id] || params.anim_cs != last_anim_cs[id])
+    {
+      auto& entry = entries[id][entry_count[id]++ % k_MaxHistory];
+      entry = { out_seq, params.anim_cs / 100.0, params.origin, params.angles, !last_sent[id] };
+    }
+    last_anim_cs[id] = params.anim_cs;
     last_sent[id] = true;
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
@@ -303,6 +343,147 @@ public:
         view_lag += (lag - view_lag) * std::min(1.0, dt);
       }
     }
+  }
+
+  // hbf_view_clock 2: runs the client's clock over the frames of the latest packet the way its engine does: each frame
+  // adds its length; in the frame after one that received a packet the clock moves by the whole milliseconds it was
+  // past that packet's time (at most 7.5), more than 0.1 s off it jumps to that time. The packet a frame had: the
+  // acknowledged one for the last frame of the packet, for the earlier ones the packets sent before them.
+  // The clock starts at the estimate; the first packet puts it within a millisecond of the client's, closer is not
+  // possible: the client's clock under a millisecond does not show in anything it sends
+  void simulate_client_clock(uint32_t ack, double view_ahead, double rtt)
+  {
+    renders_valid = view_lag_valid && client_frame_count > 0;
+
+    if (!renders_valid)
+    {
+      clock_frame.valid = false;
+      return;
+    }
+
+    for (size_t i = 0; i < client_frame_count; i++)
+    {
+      const double length = clamp<float>(client_frames[i], 0.0f, 1.0f);
+      const double estimate = frame_times[i] + view_ahead - view_lag;
+      uint32_t packet = clock_frame.valid ? clock_frame.packet : ack;
+
+      if (i + 1 == client_frame_count || int32_t(ack - packet) < 0)
+      {
+        packet = ack;
+      }
+      else
+      {
+        for (uint32_t seq = packet + 1; int32_t(ack - seq) >= 0; seq++)
+        {
+          const auto& sent = packet_times[seq % k_MaxHistory];
+
+          if (sent.first != seq || sent.second + rtt + 0.001 > frame_times[i])
+            break;
+
+          packet = seq;
+        }
+      }
+
+      // the picture this frame's command was aimed at
+      renders[i] = clock_frame;
+      renders_valid = renders_valid && clock_frame.valid;
+
+      double time = estimate;
+
+      if (clock_frame.valid)
+      {
+        time = clock_frame.time + length - (clock_correct ? clock_correction : 0.0);
+
+        // lost track (frames missing): start again
+        if (fabs(time - estimate) > 0.05)
+          time = estimate;
+      }
+      clock_correct = false;
+
+      const auto& sent = packet_times[packet % k_MaxHistory];
+
+      if (clock_frame.valid && packet != clock_frame.packet && sent.first == packet)
+      {
+        const double delta = time - sent.second;
+
+        if (fabs(delta) > 0.1)
+        {
+          time = sent.second;
+        }
+        else
+        {
+          clock_correction = clamp(trunc(delta * 1000.0), -7.5, 7.5) * 0.001;
+          clock_correct = fabs(clock_correction) < fabs(delta);
+        }
+      }
+      clock_frame = { time, packet, float(length), true };
+    }
+  }
+
+  // hbf_view_clock 2: where the client draws a player at view time view_time, from the packets up to `newest`: between
+  // the two entries of its position history around that time, past the newest one up to 1.2 of the last step; a
+  // view time older than every entry but the newest shows the one before the newest. sequence: of the newest state
+  bool client_view_history(int id, uint32_t newest, double view_time, Vector& origin, Vector& angles, int& sequence)
+  {
+    const player_ent_hist_params_s* current = nullptr;
+
+    for (uint32_t back = 0; back < k_MaxHistory && !current; back++)
+    {
+      const auto& [seq, hist] = history[id][(newest - back) % k_MaxHistory];
+
+      if (seq && seq == newest - back)
+        current = &hist;
+    }
+
+    if (!current)
+      return false;
+
+    sequence = current->sequence;
+
+    // the entries the client had, newest first, back to where the history starts
+    const client_entry_s* list[k_MaxHistory];
+    size_t count = 0;
+
+    for (uint32_t n = entry_count[id]; n-- > 0 && entry_count[id] - n <= k_MaxHistory && count < k_MaxHistory;)
+    {
+      const auto& entry = entries[id][n % k_MaxHistory];
+
+      if (int32_t(entry.seq - newest) > 0)
+        continue;
+
+      list[count++] = &entry;
+
+      if (entry.restart)
+        break;
+    }
+
+    if (!count)
+      return false;
+
+    size_t next = 0;
+    size_t prev = count > 1 ? 1 : 0;
+
+    for (size_t k = 1; k < count; k++)
+    {
+      if (view_time > list[k]->time)
+      {
+        next = k - 1;
+        prev = k;
+        break;
+      }
+    }
+    const auto& from = *list[prev];
+    const auto& to = *list[next];
+    const float frac = to.time != from.time ? clamp(float((view_time - from.time) / (to.time - from.time)), 0.0f, k_ExtrapMax) : 1.0f;
+
+    origin = from.origin + (to.origin - from.origin) * frac;
+
+    vec3_t start = { from.angles.x, from.angles.y, from.angles.z };
+    vec3_t end = { to.angles.x, to.angles.y, to.angles.z };
+    vec3_t result;
+    InterpolateAngles(start, end, result, frac);
+    angles = Vector(result[0], result[1], result[2]);
+    return true;
   }
 
   // hbf_view_clock: where the client draws a player at view time view_time, from the states it had received up to
@@ -612,6 +793,12 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   processor.calibrate_view_clock(gpGlobals->time, host_client->netchan.incoming_acknowledged);
 
+  if (phf_view_clock->value >= 2)
+  {
+    const double view_ahead = phf_lerp_packet->value ? host_client->next_messageinterval : 0.0;
+    processor.simulate_client_clock(host_client->netchan.incoming_acknowledged, view_ahead, std::max(0.0f, host_client->latency));
+  }
+
   // client rates for hbf_gait_log
   const double now = api->GetRealTime();
 
@@ -661,6 +848,10 @@ void CvarValue2_PreHook(const edict_t* pEnt, int requestID, const char* cvarName
     gait_cvar_requests.erase(gait_request);
 
     snprintf(PlayerAnimProcessor[host_id].cvar_values[cvar], sizeof(PlayerAnimProcessor[host_id].cvar_values[cvar]), "%s", cvarValue);
+
+    // hbf_view_clock 2: the client draws players ex_interp behind its clock (the engine raises it to 1 / cl_updaterate)
+    if (!strcmp(k_GaitLogCvars[cvar], "ex_interp") && atof(cvarValue) > 0)
+      PlayerAnimProcessor[host_id].ex_interp = clamp<float>(float(atof(cvarValue)), 0.001f, 0.1f);
     RETURN_META(MRES_IGNORED);
   }
   auto found = cvar_requests.find(requestID);
@@ -750,8 +941,8 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 
   nofind = 0;
 
-  // hbf_gait_log shows the client settings, asked every 5 seconds
-  if (phf_gait_log->value && api->GetRealTime() >= PlayerAnimProcessor[host_id].next_cvar_query)
+  // the client settings, asked every 5 seconds: ex_interp for hbf_view_clock 2, all of them for hbf_gait_log
+  if (api->GetRealTime() >= PlayerAnimProcessor[host_id].next_cvar_query)
   {
     PlayerAnimProcessor[host_id].next_cvar_query = api->GetRealTime() + 5.0;
 
@@ -784,6 +975,11 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
   // hbf_view_clock: needs the client's frames (ReHLDS) and a calibrated clock
   auto& host_processor = PlayerAnimProcessor[host_id];
   const bool view_clock = phf_view_clock->value && host_processor.client_frame_count && host_processor.view_lag_valid;
+
+  // hbf_view_clock 2: the picture each command was aimed at, by the client's own clock, ex_interp behind it
+  const bool client_clock = phf_view_clock->value >= 2 && view_clock && host_processor.renders_valid;
+  const double client_interp = host_processor.ex_interp > 0 ? host_processor.ex_interp : cl_interptime;
+  const auto& last_render = host_processor.renders[host_processor.client_frame_count ? host_processor.client_frame_count - 1 : 0];
   const double view_ahead = (phf_lerp_packet->value ? _host_client->next_messageinterval : 0.0) + phf_lerp_shift->value * 0.001;
 
 
@@ -807,16 +1003,46 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     auto& processor = PlayerAnimProcessor[host_id];
     auto& params = processor.processed_params[client_id];
 
-    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence, _host_client->netchan.incoming_acknowledged, cl_interptime, _host_client->next_messageinterval, params);
+    processor.process_anims(client_id, _host_client->netchan.outgoing_sequence,
+      client_clock ? last_render.packet : _host_client->netchan.incoming_acknowledged, cl_interptime, _host_client->next_messageinterval, params);
 
     // hbf_view_clock: the client's view time on each frame of this packet, the last one gives the pose for the
     // command; its clock (cl.time) is the view time plus the interpolation
     Vector frame_points[AnimProcessor::k_MaxClientFrames];
     float frame_yaws[AnimProcessor::k_MaxClientFrames];
     int frame_sequences[AnimProcessor::k_MaxClientFrames];
+    float frame_lengths[AnimProcessor::k_MaxClientFrames];
     bool frame_view = false;
 
-    if (view_clock)
+    if (client_clock)
+    {
+      frame_view = true;
+
+      for (size_t k = 0; k < processor.client_frame_count; k++)
+        frame_lengths[k] = processor.renders[k].length;
+
+      for (size_t k = processor.client_frame_count; k-- > 0 && frame_view;)
+      {
+        const auto& render = processor.renders[k];
+        const double view_time = render.time - client_interp + phf_lerp_shift->value * 0.001;
+        Vector angles;
+        frame_view = processor.client_view_history(client_id, render.packet, view_time, frame_points[k], angles, frame_sequences[k]);
+        frame_yaws[k] = angles.y;
+
+        if (frame_view && k + 1 == processor.client_frame_count)
+        {
+          params.origin = frame_points[k];
+          params.angles = angles;
+          params.render_sequence = frame_sequences[k];
+          params.m_clTime = render.time;
+          params.m_clOldTime = render.time - render.length;
+
+          const auto& newest = processor.packet_times[render.packet % AnimProcessor::k_MaxHistory];
+          processor.view_past_newest[client_id] = newest.first == render.packet ? float(view_time - newest.second) : 0.0f;
+        }
+      }
+    }
+    else if (view_clock)
     {
       const double view_shift = view_ahead - cl_interptime - processor.view_lag;
       frame_view = true;
@@ -861,7 +1087,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         // the yaw is turned smoothly across the frames only if the previous packet showed this player too
         gait.prev_yaw = processor.gait_prev_yaw[client_id];
         gait.has_prev_yaw = processor.gait_prev_yaw_valid[client_id] && processor.gait_packet[client_id] + 1 == processor.client_frames_packet;
-        gait.frames = processor.client_frames;
+        gait.frames = client_clock ? frame_lengths : processor.client_frames;
         gait.count = processor.client_frame_count;
 
         if (frame_view)
