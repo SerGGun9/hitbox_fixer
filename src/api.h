@@ -7,6 +7,8 @@ struct players_api
 	virtual client_t* GetClient(size_t index) = 0;
 	virtual model_t* GetModel(size_t model_index) = 0;	
 	virtual double GetRealTime() = 0;
+	// sv.time: the engine writes it into every packet it sends (svc_time)
+	virtual double GetServerTime() = 0;
 };
 
 struct rehlds_api : players_api
@@ -31,6 +33,10 @@ struct rehlds_api : players_api
 	double GetRealTime()
 	{
 		return g_RehldsFuncs->GetRealTime();
+	}
+	double GetServerTime()
+	{
+		return g_RehldsApi->GetServerData()->GetTime();
 	}
 };
 
@@ -84,6 +90,10 @@ struct hlds_api : players_api
 			return *real_time;
 
 		else return 0.0;
+	}
+	double GetServerTime()
+	{
+		return sv->time;
 	}
 
 	inline static server_static_t *svs;

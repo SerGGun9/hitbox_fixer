@@ -190,8 +190,9 @@ public:
   // hbf_view_clock: the client's view time runs with its frames, not in steps with the packets
   static inline constexpr float k_ExtrapMax = 1.2f; // ex_extrapmax: the client draws up to 1.2 of the last step
   std::array<std::pair<uint32_t, float>, k_MaxHistory> packet_times{}; // outgoing sequence -> server time it was sent
-  // hbf_view_clock 2: outgoing sequence -> the time the packet tells the client (svc_time): sv.time, which the engine
-  // moves one server frame past gpGlobals->time before it sends the packets
+  // hbf_view_clock 2: outgoing sequence -> the time the packet tells the client (svc_time): sv.time as a float.
+  // Not gpGlobals: a bot's command in the same server frame (pfnRunPlayerMove) leaves its own time and frametime
+  // there, and the packet would be ~10 ms off
   std::array<std::pair<uint32_t, double>, k_MaxHistory> packet_clock_times{};
   uint32_t frames_ack = 0; // the newest packet the client had when it sent the frames of the latest packet
   double frame_times[k_MaxClientFrames]{}; // server time of each of those frames
@@ -287,7 +288,7 @@ public:
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
     packet_times[out_seq % k_MaxHistory] = { out_seq, params.sendtime };
-    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(gpGlobals->time) + gpGlobals->frametime };
+    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(float(api->GetServerTime())) };
   }
   // hbf_view_clock: how long a client frame really lasted. msec counts whole milliseconds of the client's clock,
   // so the frame lies within 1 ms of it, shifted by how far that clock was past its last whole millisecond.
