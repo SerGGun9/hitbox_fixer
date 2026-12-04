@@ -84,7 +84,8 @@ FUNCTION(PROJECT_VERSION_FROM_GIT)
 	IF(NOT RES)
 		SET(commit "${COUT}")
 
-		GIT_EXEC(describe --tags)
+		# only base version tags X.Y.Z: release tags (2.0.3.21, Release) do not break the count
+		GIT_EXEC(describe --tags --match "[0-9]*.[0-9]*.[0-9]*" --exclude "*.*.*.*")
 		IF(NOT RES AND COUT MATCHES "^${GIT_TAG_MATCH}$")
 			SET(reason "from tag ${COUT}")
 			SET(major "${CMAKE_MATCH_1}")
