@@ -150,6 +150,8 @@ struct gait_log_run_s
   float twist_end;
   float z_start;
   float z_end;
+  float gaitframe_start;
+  float gaitframe_end;
 };
 
 class AnimProcessor
@@ -1043,6 +1045,7 @@ struct gait_log_stats_s
   float min_dt;
   float max_dt;
   float max_speed;
+  float gaitframe_before;
 };
 
 const char* GaitLogName(int id)
@@ -1065,9 +1068,9 @@ void GaitLogFlushRun(int host_id, int player)
     snprintf(z, sizeof(z), " | z %.2f->%.2f", run.z_start, run.z_end);
 
   char text[320];
-  snprintf(text, sizeof(text), "[%.3f-%.3f] %s>%s %s x%d | legs %.1f->%.1f tw %.1f->%.1f%s\n",
+  snprintf(text, sizeof(text), "[%.3f-%.3f] %s>%s %s x%d | legs %.1f->%.1f tw %.1f->%.1f gf %.2f->%.2f%s\n",
     run.time_start, run.time_end, GaitLogName(host_id), GaitLogName(player), run.label, run.updates,
-    run.legs_start, run.legs_end, run.twist_start, run.twist_end, z);
+    run.legs_start, run.legs_end, run.twist_start, run.twist_end, run.gaitframe_start, run.gaitframe_end, z);
 
   GaitLogWrite(text, false);
   run.updates = 0;
@@ -1154,12 +1157,14 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
       run.legs_start = stats.legs_before;
       run.twist_start = NormalizeYaw(params.angles[1] - stats.legs_before);
       run.z_start = stats.start.z;
+      run.gaitframe_start = stats.gaitframe_before;
     }
     run.updates++;
     run.time_end = time;
     run.legs_end = params.gaityaw;
     run.twist_end = twist;
     run.z_end = end.z;
+    run.gaitframe_end = params.gaitframe;
     return;
   }
   GaitLogFlushRun(gait.host_id, player);
@@ -1209,12 +1214,12 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   char text[512];
   snprintf(text, sizeof(text),
     "[%.3f] %s>%s %s | legs %.1f->%.1f body %.1f tw %.1f%s | fr %d (%.0f-%.0f ms) walk %d%s max %.0f u/s"
-    " | moved %.3f (%.3f %.3f %.3f) to (%.2f %.2f %.2f) | view %+.1f ms gap %.1f ms | seq %d/%d gf %.2f\n",
+    " | moved %.3f (%.3f %.3f %.3f) to (%.2f %.2f %.2f) | view %+.1f ms gap %.1f ms | seq %d/%d gait %d gf %.2f->%.2f\n",
     time, GaitLogName(gait.host_id), GaitLogName(player), reason,
     stats.legs_before, params.gaityaw, params.angles[1], twist, turn,
     stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, long_frames, stats.max_speed,
     moved, stats.delta.x, stats.delta.y, stats.delta.z, end.x, end.y, end.z,
-    processor.view_past_newest[player] * 1000.0f, packet_gap * 1000.0f, params.sequence, params.render_sequence, params.gaitframe);
+    processor.view_past_newest[player] * 1000.0f, packet_gap * 1000.0f, params.sequence, params.render_sequence, params.gaitsequence, stats.gaitframe_before, params.gaitframe);
 
   GaitLogWrite(text, console);
 }
@@ -1273,7 +1278,7 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_fra
   const float start_yaw = end_yaw - yaw_delta;
   float elapsed = 0;
   float movement = 0;
-  gait_log_stats_s stats{ params.gaityaw, params.m_flYawModifier, start, delta, 0, 0, 0, 1.0f, 0.0f, 0.0f };
+  gait_log_stats_s stats{ params.gaityaw, params.m_flYawModifier, start, delta, 0, 0, 0, 1.0f, 0.0f, 0.0f, params.gaitframe };
 
   for (size_t i = 0; i < gait.count; i++)
   {
