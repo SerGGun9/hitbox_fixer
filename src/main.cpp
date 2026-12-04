@@ -190,6 +190,9 @@ public:
   // hbf_view_clock: the client's view time runs with its frames, not in steps with the packets
   static inline constexpr float k_ExtrapMax = 1.2f; // ex_extrapmax: the client draws up to 1.2 of the last step
   std::array<std::pair<uint32_t, float>, k_MaxHistory> packet_times{}; // outgoing sequence -> server time it was sent
+  // hbf_view_clock 2: outgoing sequence -> the time the packet tells the client (svc_time): sv.time, which the engine
+  // moves one server frame past gpGlobals->time before it sends the packets
+  std::array<std::pair<uint32_t, double>, k_MaxHistory> packet_clock_times{};
   uint32_t frames_ack = 0; // the newest packet the client had when it sent the frames of the latest packet
   double frame_times[k_MaxClientFrames]{}; // server time of each of those frames
   double frame_mean_ms = 0; // mean msec of the client's frames
@@ -202,7 +205,8 @@ public:
   float view_past_newest[32]{}; // hbf_gait_log: per player, view time of the last frame minus the newest packet it had
 
   // hbf_view_clock 2: the client's clock (cl.time) frame by frame, and for every frame of the latest packet the
-  // picture its command was aimed at: the one the client drew in the frame before
+  // picture its command was aimed at: the one the client drew in that frame right after sending the command, the only
+  // picture that shows the command's view angles (where the shot went) together with the players
   struct client_render_s
   {
     double time; // cl.time
@@ -283,6 +287,7 @@ public:
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
     packet_times[out_seq % k_MaxHistory] = { out_seq, params.sendtime };
+    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(gpGlobals->time) + gpGlobals->frametime };
   }
   // hbf_view_clock: how long a client frame really lasted. msec counts whole milliseconds of the client's clock,
   // so the frame lies within 1 ms of it, shifted by how far that clock was past its last whole millisecond.
@@ -384,8 +389,7 @@ public:
         }
       }
 
-      // the picture this frame's command was aimed at
-      renders[i] = clock_frame;
+      // the clock runs on from the frame before: without it the frame's time is only the estimate
       renders_valid = renders_valid && clock_frame.valid;
 
       double time = estimate;
@@ -400,7 +404,7 @@ public:
       }
       clock_correct = false;
 
-      const auto& sent = packet_times[packet % k_MaxHistory];
+      const auto& sent = packet_clock_times[packet % k_MaxHistory];
 
       if (clock_frame.valid && packet != clock_frame.packet && sent.first == packet)
       {
@@ -417,6 +421,9 @@ public:
         }
       }
       clock_frame = { time, packet, float(length), true };
+
+      // the picture this frame's command was aimed at: drawn in this frame, after the command
+      renders[i] = clock_frame;
     }
   }
 
