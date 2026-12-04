@@ -208,10 +208,15 @@ void VisDump(int player, const char* reason)
 
 void VisRecordFrame(int player, cl_entity_t* ent, studiohdr_t* header, double cltime)
 {
-	if (!hbf_vis_log || !hbf_vis_log->value || player < 0 || player >= 32)
+	// a corpse is drawn as its player too, from another entity
+	if (!hbf_vis_log || !hbf_vis_log->value || player < 0 || player >= 32 || !ent->player || ent->index != player + 1)
 		return;
 
 	auto info = g_pStudio->PlayerInfo(player);
+
+	if (!info)
+		return;
+
 	auto& p = vis_players[player];
 	const int seq = cls->netchan.outgoing_sequence;
 	auto& f = p.frames[seq & 63];
