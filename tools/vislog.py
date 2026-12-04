@@ -6,6 +6,10 @@
                                                 из истории позиций окна, на ex_interp позади своих часов
   python3 tools/vislog.py clock hbf_vis.log     часы клиента по правилу движка: длина кадра, в кадре после
                                                 пакета сдвиг на целые мс, на которые часы обгоняли время пакета
+  python3 tools/vislog.py phase hbf_vis.log     ошибка часов модуля (sv) по доле миллисекунды: доли кадров и
+                                                средняя фаза по 10 с (держится до сброса часов клиента)
+  python3 tools/vislog.py cmds hbf_vis.log      cl_cmdrate ниже fps: ошибка часов модуля в кадре команды по тому,
+                                                в каких кадрах команды пришёл пакет (N — пришёл, . — нет)
 
 Окно журнала: строка "== причина", кадры (по одному на команду), затем строки "ph" — история позиций движка.
 """
@@ -130,9 +134,55 @@ def cmd_clock(path):
           f'(sd {statistics.pstdev(errors):.3f}), мимо на ±1 мс: {off} (округление журнала до 0.1 мс)')
 
 
+def cmd_phase(path):
+    """Клиент сдвигает часы на целые мс, поэтому ошибка модуля по доле мс постоянна до сброса часов."""
+    errors = []
+    buckets = {}
+    for window in windows(path):
+        for frame in window['frames']:
+            if 'server' not in frame or abs(frame['server']['clock_ms']) > 3:
+                continue
+            errors.append(abs(frame['server']['clock_ms']))
+            buckets.setdefault(int(frame['time'] // 10), []).append(frame['server']['clock_ms'])
+    if not errors:
+        print(f'{path}: нет кадров с данными сервера')
+        return
+    near = 100.0 * sum(1 for e in errors if e < 0.25) / len(errors)
+    half = 100.0 * sum(1 for e in errors if 0.25 <= e < 0.75) / len(errors)
+    phases = []
+    for b in sorted(buckets):
+        s = sum(math.sin(2 * math.pi * x) for x in buckets[b])
+        c = sum(math.cos(2 * math.pi * x) for x in buckets[b])
+        phases.append(f'{b * 10}s {math.atan2(s, c) / (2 * math.pi):+.2f}')
+    print(f'{path}: |sv| < 0.25 мс {near:.0f}%, 0.25-0.75 мс {half:.0f}% | фаза по 10 с: ' + ', '.join(phases))
+
+
+def cmd_cmds(path):
+    """Данные сервера приходят на каждую команду, если команд меньше, чем пакетов (cl_cmdrate 72: 48 команд/с)."""
+    groups = {}
+    for window in windows(path):
+        by_seq = {frame['seq']: frame for frame in window['frames']}
+        last = None
+        for frame in window['frames']:
+            if 'server' not in frame:
+                continue
+            seqs = range(last + 1, frame['seq'] + 1) if last is not None else range(0)
+            if 1 <= len(seqs) <= 4 and all(s in by_seq and s - 1 in by_seq for s in seqs):
+                pattern = ''.join('N' if by_seq[s]['packet'] != by_seq[s - 1]['packet'] else '.' for s in seqs)
+                groups.setdefault(pattern, []).append(frame['server']['clock_ms'])
+            last = frame['seq']
+    for pattern, v in sorted(groups.items(), key=lambda g: -len(g[1])):
+        if len(v) < 5:
+            continue
+        off = 100.0 * sum(1 for x in v if abs(x) > 1.5) / len(v)
+        print(f'{path}: {pattern:5} команд {len(v):4}, sv {statistics.mean(v):+6.2f} мс '
+              f'(sd {statistics.pstdev(v):.2f}), |sv| > 1.5 мс: {off:.0f}%')
+
+
 if __name__ == '__main__':
-    if len(sys.argv) < 3 or sys.argv[1] not in ('summary', 'interp', 'clock'):
+    commands = {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock, 'phase': cmd_phase, 'cmds': cmd_cmds}
+    if len(sys.argv) < 3 or sys.argv[1] not in commands:
         print(__doc__)
         sys.exit(1)
     for log in sys.argv[2:]:
-        {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock}[sys.argv[1]](log)
+        commands[sys.argv[1]](log)
