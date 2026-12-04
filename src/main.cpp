@@ -134,6 +134,22 @@ void MSG_WriteAngleAsDelta(float baseAngle, float newAngle, int numbits, uint32_
   MSG_WriteBits(numbits, bitstream, bitPos, deltaBits);
 }
 
+// hbf_gait_log: updates merged into one line: a standing player only turns the legs to the body or sinks
+// in place, or the player is dead
+struct gait_log_run_s
+{
+  const char* label;
+  int updates;
+  float time_start;
+  float time_end;
+  float legs_start;
+  float legs_end;
+  float twist_start;
+  float twist_end;
+  float z_start;
+  float z_end;
+};
+
 class AnimProcessor
 {
   static inline constexpr size_t k_MaxHistory = 64;
@@ -165,6 +181,8 @@ public:
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
+  gait_log_run_s gait_run[32]{}; // per player: merged updates not written yet
+  char viewer_line[256]{}; // the viewer's rates as last written
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
   void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
@@ -799,14 +817,68 @@ struct gait_log_stats_s
   float max_speed;
 };
 
+const char* GaitLogName(int id)
+{
+  auto client = api->GetClient(id);
+  return client && client->edict ? STRING(client->edict->v.netname) : "?";
+}
+
+// hbf_gait_log: writes the merged updates of a player, if any
+void GaitLogFlushRun(int host_id, int player)
+{
+  auto& run = PlayerAnimProcessor[host_id].gait_run[player];
+
+  if (!run.updates)
+    return;
+
+  char z[48] = "";
+
+  if (run.z_end != run.z_start)
+    snprintf(z, sizeof(z), " | z %.2f->%.2f", run.z_start, run.z_end);
+
+  char text[320];
+  snprintf(text, sizeof(text), "[%.3f-%.3f] %s>%s %s x%d | legs %.1f->%.1f tw %.1f->%.1f%s\n",
+    run.time_start, run.time_end, GaitLogName(host_id), GaitLogName(player), run.label, run.updates,
+    run.legs_start, run.legs_end, run.twist_start, run.twist_end, z);
+
+  GaitLogWrite(text, false);
+  run.updates = 0;
+}
+
+// hbf_gait_log: the viewer's real rates and settings, written when they change
+void GaitLogViewer(int host_id)
+{
+  auto& processor = PlayerAnimProcessor[host_id];
+  auto host_client = api->GetClient(host_id);
+  const float updates = host_client && host_client->next_messageinterval > 0 ? float(1.0 / host_client->next_messageinterval) : 0.0f;
+  const int lerp_msec = host_client ? host_client->lastcmd.lerp_msec : 0;
+  char line[sizeof(processor.viewer_line)];
+
+  snprintf(line, sizeof(line), "%s: fps %.0f (by msec %.0f), cmd %.0f/s, upd %.0f/s, lerp %d ms | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s",
+    GaitLogName(host_id), processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates, lerp_msec,
+    processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
+
+  if (!strcmp(line, processor.viewer_line))
+    return;
+
+  memcpy(processor.viewer_line, line, sizeof(line));
+
+  char text[sizeof(line) + 32];
+  snprintf(text, sizeof(text), "[%.3f] viewer %s\n", gpGlobals->time, line);
+  GaitLogWrite(text, true);
+}
+
 void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait, const gait_log_stats_s& stats)
 {
   auto& processor = PlayerAnimProcessor[gait.host_id];
   const int player = gait.player_id;
   const bool walking = stats.walking_frames > 0;
   const bool was_walking = processor.gait_was_moving[player];
+  const Vector end = stats.start + stats.delta;
   const float moved = stats.delta.Length();
   const float legs_turn = NormalizeYaw(params.gaityaw - stats.legs_before);
+  const float twist = NormalizeYaw(params.angles[1] - params.gaityaw);
+  const float time = gpGlobals->time;
   const char* reason = nullptr;
   bool console = true;
 
@@ -820,15 +892,43 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
     reason = "MICRO-MOVE COUNTED AS WALKING";
   else if (walking != was_walking)
     reason = walking ? "starts walking" : "stops walking";
-  else if (!walking && moved > 0)
-  {
-    reason = "micro-move below walking speed";
-    console = false;
-  }
-  else if (!walking && fabs(legs_turn) >= 1.0f)
-    reason = "legs turn to the body";
   else if (params.m_flYawModifier != stats.turn_speed_before)
     reason = "legs turn speed changed";
+
+  // merged into one line: a standing player turns the legs to the body or sinks in place, or a dead one
+  const char* merge = nullptr;
+
+  if (!processor.gait_mark[player])
+  {
+    if (params.render_sequence > 100)
+      merge = "dead";
+    else if (!reason && !walking && (moved > 0 || legs_turn != 0))
+      merge = "standing";
+  }
+
+  if (merge)
+  {
+    auto& run = processor.gait_run[player];
+
+    if (run.updates && run.label != merge)
+      GaitLogFlushRun(gait.host_id, player);
+
+    if (!run.updates)
+    {
+      run.label = merge;
+      run.time_start = time;
+      run.legs_start = stats.legs_before;
+      run.twist_start = NormalizeYaw(params.angles[1] - stats.legs_before);
+      run.z_start = stats.start.z;
+    }
+    run.updates++;
+    run.time_end = time;
+    run.legs_end = params.gaityaw;
+    run.twist_end = twist;
+    run.z_end = end.z;
+    return;
+  }
+  GaitLogFlushRun(gait.host_id, player);
 
   const double now = api->GetRealTime();
 
@@ -856,28 +956,26 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
   if (!reason)
     return;
 
-  auto host_client = api->GetClient(gait.host_id);
-  auto player_client = api->GetClient(player);
-  const char* host_name = host_client && host_client->edict ? STRING(host_client->edict->v.netname) : "?";
-  const char* player_name = player_client && player_client->edict ? STRING(player_client->edict->v.netname) : "?";
-  const Vector end = stats.start + stats.delta;
-  const float updates = host_client && host_client->next_messageinterval > 0 ? float(1.0 / host_client->next_messageinterval) : 0.0f;
-  char text[1536];
+  GaitLogViewer(gait.host_id);
 
+  char turn[48] = "";
+  char long_frames[24] = "";
+
+  if (params.m_flYawModifier != stats.turn_speed_before)
+    snprintf(turn, sizeof(turn), " turn %.2f->%.2f", stats.turn_speed_before, params.m_flYawModifier);
+
+  if (stats.long_frames)
+    snprintf(long_frames, sizeof(long_frames), " long %d", stats.long_frames);
+
+  char text[512];
   snprintf(text, sizeof(text),
-    "[HBF %.3f] \"%s\" sees \"%s\": %s\n"
-    "  legs %.2f -> %.2f, body %.2f, twist %.2f, turn speed %.2f -> %.2f\n"
-    "  frames %d (%.0f..%.0f ms), walking %d, long %d, moved %.5f (%.5f %.5f %.5f), max speed %.2f u/s (walking from 5)\n"
-    "  prevgaitorigin %.5f %.5f %.5f -> %.5f %.5f %.5f\n"
-    "  gaitframe %.3f, gaitmovement %.4f, clTime %.6f, clOldTime %.6f, sequence %d (drawn %d)\n"
-    "  viewer: fps %.1f real / %.1f by msec, cmd %.1f/s, upd %.1f/s | fps_max %s, cl_updaterate %s, cl_cmdrate %s, ex_interp %s\n",
-    gpGlobals->time, host_name, player_name, reason,
-    stats.legs_before, params.gaityaw, params.angles[1], NormalizeYaw(params.angles[1] - params.gaityaw), stats.turn_speed_before, params.m_flYawModifier,
-    stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, stats.long_frames, moved, stats.delta.x, stats.delta.y, stats.delta.z, stats.max_speed,
-    stats.start.x, stats.start.y, stats.start.z, end.x, end.y, end.z,
-    params.gaitframe, params.m_flGaitMovement, params.m_clTime, params.m_clOldTime, params.sequence, params.render_sequence,
-    processor.fps_real, processor.fps_by_msec, processor.packets_per_sec, updates,
-    processor.cvar_values[0], processor.cvar_values[1], processor.cvar_values[2], processor.cvar_values[3]);
+    "[%.3f] %s>%s %s | legs %.1f->%.1f body %.1f tw %.1f%s | fr %d (%.0f-%.0f ms) walk %d%s max %.0f u/s"
+    " | moved %.3f (%.3f %.3f %.3f) to (%.2f %.2f %.2f) | seq %d/%d gf %.2f\n",
+    time, GaitLogName(gait.host_id), GaitLogName(player), reason,
+    stats.legs_before, params.gaityaw, params.angles[1], twist, turn,
+    stats.frames, stats.min_dt * 1000.0f, stats.max_dt * 1000.0f, stats.walking_frames, long_frames, stats.max_speed,
+    moved, stats.delta.x, stats.delta.y, stats.delta.z, end.x, end.y, end.z,
+    params.sequence, params.render_sequence, params.gaitframe);
 
   GaitLogWrite(text, console);
 }
