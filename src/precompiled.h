@@ -61,6 +61,7 @@ extern void (PlayerPreThinkPre)(edict_t* pEntity);
 extern void ClientCommandPre(edict_t* pEntity);
 extern void (PlayerPostThinkPost)(edict_t* pEntity);
 extern void (UpdateClientDataPost) (const struct edict_s* ent, int sendweapons, struct clientdata_s* cd);
+extern int	(AddToFullPackPre)(struct entity_state_s* state, int e, edict_t* ent, edict_t* host, int hostflags, int player, unsigned char* pSet);
 extern int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict_t* host, int hostflags, int player, unsigned char* pSet);
 extern void (PutInServer)	(edict_t* pEntity);
 extern void (StartFramePost)();

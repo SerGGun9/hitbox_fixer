@@ -41,7 +41,7 @@ DLL_FUNCTIONS gFunctionTable =
 	NULL,					// pfnPM_FindTextureType
 	NULL,					// pfnSetupVisibility
 	NULL,					// pfnUpdateClientData
-	NULL,					// pfnAddToFullPack
+	AddToFullPackPre,					// pfnAddToFullPack
 	NULL,					// pfnCreateBaseline
 	NULL,					// pfnRegisterEncoders
 	NULL,					// pfnGetWeaponData

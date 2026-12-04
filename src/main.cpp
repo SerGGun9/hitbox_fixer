@@ -25,6 +25,8 @@ cvar_t hf_view_clock = { "hbf_view_clock", "2", FCVAR_SERVER | FCVAR_PROTECTED, 
 cvar_t* phf_view_clock;
 cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f, NULL };
 cvar_t* phf_gait_log;
+cvar_t hf_respawn_restart = { "hbf_respawn_restart", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
+cvar_t* phf_respawn_restart;
 char g_GaitLogPath[MAX_PATH];
 FILE* g_GaitLogFile = nullptr;
 cvar_t* phf_hitbox_fix;
@@ -87,12 +89,6 @@ float BitAngle(float fAngle, int numbits)
   }
 
   return angle;
-}
-
-float BitTime8(float f2)
-{
-  int32 twVal = (int)(f2 * 100.0);
-  return (float)(twVal / 100.0);
 }
 
 uint32_t MSG_ReadBits(int numbits, uint32_t& bitstream, int& bitPos) {
@@ -164,6 +160,44 @@ public:
   bool can_debug = false;
   player_anim_params_s processed_params[32];
   bool last_sent[32]{}; // per player: the latest packet carried it
+  bool last_dead[32]{}; // per player: the latest state the packets carried was a dead one
+  uint32_t respawn_hidden_from[32]{}; // hbf_respawn_restart: per player, the first packet it was kept out of, 0 = sent
+
+  // hbf_respawn_restart: after a respawn the client draws the player sliding from its corpse to the spawn point (the
+  // corpse's animtime stands still, so one step of its history spans the death), and whether its frames run past the
+  // spawn state before the next one comes decides, below a millisecond of its clock, the side the standing legs
+  // settle on and their turn speed. A player missing from the packet the delta is taken from comes as a new entity:
+  // the client starts its history at the spawn point (as for a player that reappears, see `restart`).
+  // Returns true while the player stays out of this viewer's packets
+  bool hide_respawned(int id, bool enabled, bool alive, uint32_t out_seq, int delta_sequence)
+  {
+    if (!enabled)
+    {
+      respawn_hidden_from[id] = 0;
+      return false;
+    }
+
+    if (respawn_hidden_from[id])
+    {
+      // delta_sequence: the last packet the client has (8 bits), the engine takes the delta from it (-1: no delta);
+      // 64 packets at most, in case the client stops answering (the 8-bit comparison holds up to 128)
+      const bool base_without = delta_sequence < 0 || ((delta_sequence - int(respawn_hidden_from[id])) & 0xFF) < 0x80;
+
+      if (base_without || out_seq - respawn_hidden_from[id] > 64)
+      {
+        respawn_hidden_from[id] = 0;
+        return false;
+      }
+      return true;
+    }
+
+    if (alive && last_sent[id] && last_dead[id])
+    {
+      respawn_hidden_from[id] = out_seq;
+      return true;
+    }
+    return false;
+  }
 
   // hbf_view_clock 2: the client's position history of each player, as its engine keeps it: an entry each time a
   // packet brings a new animtime (sent in whole hundredths of a second), at that time; a player that reappears in
@@ -264,7 +298,14 @@ public:
     params.origin.z = int(state->origin.z * 32) / 32.f;
 
 
-    params.animtime = BitTime8(state->animtime);
+    // animtime as the client decodes it: the engine sends whole hundredths before the packet's time,
+    // (int)(sv.time * 100) - (int)(animtime * 100), and the client takes them off the packet time it got as a float
+    // (svc_time). Right on a hundredth the float can fall into the next or the previous one, and so does the client's
+    // animtime; the state after it then often brings no new one (logs of 2.0.3.42: 5 such packets, each a position
+    // mismatch of one step on the run). With sv_rehlds_local_gametime 0
+    const double server_time = api->GetServerTime();
+    params.anim_cs = int(double(float(server_time)) * 100.0) - (int(server_time * 100.0) - int(double(state->animtime) * 100.0));
+    params.animtime = float(params.anim_cs / 100.0);
     params.framerate = state->framerate;
     params.controller[0] = state->controller[0];
     params.controller[1] = state->controller[1];
@@ -273,7 +314,6 @@ public:
     params.blending[0] = state->blending[0];
     params.blending[1] = state->blending[1];
     params.sendtime = gpGlobals->time;
-    params.anim_cs = int(double(state->animtime) * 100.0);
 
     // the client starts a player that reappears in the packets from this state, without interpolation
     params.nointerp = (state->effects & EF_NOINTERP) || !last_sent[id];
@@ -285,10 +325,11 @@ public:
     }
     last_anim_cs[id] = params.anim_cs;
     last_sent[id] = true;
+    last_dead[id] = state->health <= 0;
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
     packet_times[out_seq % k_MaxHistory] = { out_seq, params.sendtime };
-    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(float(api->GetServerTime())) };
+    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(float(server_time)) };
   }
   // hbf_view_clock: how long a client frame really lasted. msec counts whole milliseconds of the client's clock,
   // so the frame lies within 1 ms of it, shifted by how far that clock was past its last whole millisecond.
@@ -1996,6 +2037,25 @@ void PlayerPostThinkPost(edict_t* pEntity)
 }
 
 
+// hbf_respawn_restart: a player that just respawned stays out of the viewer's packets (see hide_respawned)
+int	(AddToFullPackPre)(struct entity_state_s* state, int e, edict_t* ent, edict_t* host, int hostflags, int player, unsigned char* pSet)
+{
+  if (!player || ent == host)
+  {
+    RETURN_META_VALUE(MRES_IGNORED, 0);
+  }
+  const int host_id = ENTINDEX(host) - 1;
+  const auto client = api->GetClient(host_id);
+  const bool enabled = phf_hitbox_fix->value && phf_respawn_restart->value;
+
+  if (PlayerAnimProcessor[host_id].hide_respawned(ENTINDEX(ent) - 1, enabled, ent->v.health > 0,
+    client->netchan.outgoing_sequence, client->delta_sequence))
+  {
+    RETURN_META_VALUE(MRES_SUPERCEDE, 0);
+  }
+  RETURN_META_VALUE(MRES_IGNORED, 0);
+}
+
 int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict_t* host, int hostflags, int player, unsigned char* pSet)
 {
   int i;
@@ -2009,7 +2069,8 @@ int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict
 
   // the engine sends the player only if AddToFullPack returned 1
   const int sent = META_RESULT_STATUS >= MRES_OVERRIDE ? META_RESULT_OVERRIDE_RET(int) : META_RESULT_ORIG_RET(int);
-  PlayerAnimProcessor[host_id].add_history(id, _host_client->netchan.outgoing_sequence, state, sent != 0);
+  const bool hidden = PlayerAnimProcessor[host_id].respawn_hidden_from[id] != 0;
+  PlayerAnimProcessor[host_id].add_history(id, _host_client->netchan.outgoing_sequence, state, sent != 0 && !hidden);
 
   RETURN_META_VALUE(MRES_IGNORED, 0);
 }
@@ -2366,6 +2427,7 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_lerp_packet);
   CVAR_REGISTER(&hf_view_clock);
   CVAR_REGISTER(&hf_gait_log);
+  CVAR_REGISTER(&hf_respawn_restart);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
   phf_debug = CVAR_GET_POINTER(hf_debug.name);
@@ -2375,6 +2437,7 @@ bool OnMetaAttach()
   phf_lerp_packet = CVAR_GET_POINTER(hf_lerp_packet.name);
   phf_view_clock = CVAR_GET_POINTER(hf_view_clock.name);
   phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
+  phf_respawn_restart = CVAR_GET_POINTER(hf_respawn_restart.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
   if (g_RehldsHookchains)
