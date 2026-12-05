@@ -16,6 +16,9 @@
                                                 переход из прошлой анимации, наклон или контроллеры
   python3 tools/vislog.py gait hbf_vis.log      ноги: смены анимации ног с фазой у обеих сторон (где рождается
                                                 сдвиг фазы) и кадры, где клиент двигал ноги не один раз
+  python3 tools/vislog.py drift hbf_vis.log     сдвиг фазы ног сервера от клиента: где он меняется и остаётся
+                                                (копится до прыжка; у нуля цикла смена анимации делает из него
+                                                полцикла) и разница ног в этом кадре
 
 Окно журнала: строка "== причина", кадры (по одному на команду), затем строки "ph" — история позиций движка.
 С hbf_vis_log 2 кадры пишутся все подряд, а строка "== причина at <номер команды>" только отмечает событие.
@@ -316,9 +319,22 @@ def cmd_gait(path):
               f"фаза {f['gait']['before']:.2f}->{f['gf']:.2f}, ноги {f['sequence']}/{f['gaitsequence']}")
 
 
+def cmd_drift(path):
+    """Сдвиг фазы ног (сервер минус клиент) меняется и держится: разовые расхождения в один кадр не в счёт."""
+    points = [(f, gait_diff(f['gf'], f['server']['gf'], f['gaitsequence'])) for f in all_frames(path)
+              if f.get('server', {}).get('gaitsequence') == f['gaitsequence'] and f['gaitsequence'] in GAIT_FRAMES]
+    steps = 0
+    for (_, before), (f, now), (_, after) in zip(points, points[1:], points[2:]):
+        if abs(now - before) > 0.03 and abs(after - now) < 0.03:
+            steps += 1
+            print(f"  {f['time']:9.3f} {f['seq']}: сдвиг {before:+.2f} -> {now:+.2f}, ноги {f['gaitsequence']}, "
+                  f"разница ног {f['server']['dlegs']:+.1f}")
+    print(f'{path}: устойчивых изменений сдвига фазы {steps}')
+
+
 if __name__ == '__main__':
     commands = {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock, 'phase': cmd_phase, 'cmds': cmd_cmds,
-                'hb': cmd_hb, 'pose': cmd_pose, 'gait': cmd_gait}
+                'hb': cmd_hb, 'pose': cmd_pose, 'gait': cmd_gait, 'drift': cmd_drift}
     if len(sys.argv) < 3 or sys.argv[1] not in commands:
         print(__doc__)
         sys.exit(1)

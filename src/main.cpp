@@ -334,7 +334,9 @@ public:
     if (!last_sent[id] || params.anim_cs != last_anim_cs[id])
     {
       auto& entry = entries[id][entry_count[id]++ % k_MaxHistory];
-      entry = { out_seq, params.anim_cs / 100.0, params.origin, params.angles, !last_sent[id] };
+      // the client keeps the entry time as a float (DT_TIMEWINDOW_8): past 256 s on the map it is up to 15 us off the
+      // hundredth, past 512 s up to 30
+      entry = { out_seq, double(params.animtime), params.origin, params.angles, !last_sent[id] };
     }
     last_anim_cs[id] = params.anim_cs;
     last_sent[id] = true;
@@ -1125,7 +1127,9 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
       for (size_t k = processor.client_frame_count; k-- > 0 && frame_view;)
       {
         const auto& render = processor.renders[k];
-        const double view_time = render.time - client_interp + phf_lerp_shift->value * 0.001;
+        // the engine draws at a float view time (hw.dll: fld ex_interp, fsubr cl.time, fstp dword): past 256 s on the
+        // map it moves in steps of 30 us, past 512 s of 61, past 1024 s of 122
+        const double view_time = float(render.time - client_interp + phf_lerp_shift->value * 0.001);
         Vector angles;
         frame_view = processor.client_view_history(client_id, render.packet, view_time, frame_points[k], angles, frame_sequences[k]);
         frame_yaws[k] = angles.y;
