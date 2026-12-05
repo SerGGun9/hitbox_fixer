@@ -94,7 +94,7 @@ DLL_FUNCTIONS gFunctionTable_Post =
 	NULL,					// pfnPM_Init
 	NULL,					// pfnPM_FindTextureType
 	NULL,					// pfnSetupVisibility
-	NULL,	// pfnUpdateClientData
+	UpdateClientDataPost,	// pfnUpdateClientData
 	AddToFullPackPost,					// pfnAddToFullPack
 	NULL,					// pfnCreateBaseline
 	NULL,					// pfnRegisterEncoders

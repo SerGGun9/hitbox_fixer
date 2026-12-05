@@ -162,6 +162,21 @@ struct vis_clock_s
 	double next_report;
 } vis_clock;
 
+// hbf_vis_log: the client's clock (cl.time) moves by whole milliseconds against the sum of its frame lengths, except
+// when it takes a packet's time (more than 0.1 s off it) or a correction is cut at 7.5 ms. Only then does its part of
+// a millisecond change, and the server can know it only from such moments: each is written ("cr"), with the 1500
+// frames after it ("ct"). Checked every frame (HUD_Frame) against two sums: of cl.time - cl.oldtime and of the
+// frame time HUD_Frame gets, and in svc_time
+struct vis_clock_part_s
+{
+	double steps; // cl.time - cl.oldtime of every frame, added up
+	double frames; // HUD_Frame's frame time, added up
+	double last_time;
+	double part[2]; // part of a millisecond of cl.time - steps, cl.time - frames
+	int trace_left;
+	bool valid;
+} vis_clock_part;
+
 vis_player_s vis_players[32];
 FILE* vis_log = nullptr;
 cvar_t* hbf_vis_log = nullptr;
@@ -1011,6 +1026,71 @@ bool is_active_app()
 {
 	return true;
 }
+double VisMsPart(double seconds)
+{
+	const double ms = seconds * 1000.0;
+	return ms - floor(ms);
+}
+
+void VisClockFrame(double frame_time)
+{
+	if (!hbf_vis_log || !hbf_vis_log->value || !g_pStudio || !cls)
+		return;
+
+	int framecount;
+	double now, old;
+	g_pStudio->GetTimes(&framecount, &now, &old);
+
+	auto& c = vis_clock_part;
+	c.steps += now - old;
+	c.frames += frame_time;
+
+	const double part[2] = { VisMsPart(now - c.steps), VisMsPart(now - c.frames) };
+	bool changed = !c.valid || now < c.last_time;
+
+	for (int i = 0; i < 2; i++)
+	{
+		double change = part[i] - c.part[i];
+		change -= floor(change + 0.5);
+		changed = changed || fabs(change) > 0.002;
+	}
+	if (changed)
+	{
+		VisWrite("cr %d in %d | cl.time %.6f was %.6f step %.4f ms frame %.4f ms | ms part %.4f %.4f -> %.4f %.4f\n",
+			cls->netchan.outgoing_sequence, cls->netchan.incoming_sequence, now, c.last_time, (now - old) * 1000.0,
+			frame_time * 1000.0, c.valid ? c.part[0] : -1.0, c.valid ? c.part[1] : -1.0, part[0], part[1]);
+		c.trace_left = 1500;
+	}
+	if (c.trace_left > 0)
+	{
+		c.trace_left--;
+		VisWrite("ct %d in %d t %.6f st %.4f fr %.4f ms %.4f %.4f\n", cls->netchan.outgoing_sequence,
+			cls->netchan.incoming_sequence, now, (now - old) * 1000.0, frame_time * 1000.0, part[0], part[1]);
+	}
+	c.part[0] = part[0];
+	c.part[1] = part[1];
+	c.last_time = now;
+	c.valid = true;
+}
+
+pfnEngineMessage Parse_Time_Orig = nullptr;
+
+// svc_time: the client may take the packet's time here
+void Parse_Time()
+{
+	int framecount;
+	double before, after, old;
+	g_pStudio->GetTimes(&framecount, &before, &old);
+	Parse_Time_Orig();
+	g_pStudio->GetTimes(&framecount, &after, &old);
+
+	if (hbf_vis_log && hbf_vis_log->value && after != before)
+	{
+		VisWrite("cr %d in %d | svc_time: cl.time %.6f -> %.6f\n", cls->netchan.outgoing_sequence,
+			cls->netchan.incoming_sequence, before, after);
+	}
+}
+
 void Parse_Timescale()
 {
 	static char i_buffer[0xffff];
@@ -1090,6 +1170,12 @@ pfnEngineMessage HookEngineMsg(char* szMsgName, pfnEngineMessage pfn)
 	}
 
 	return Original;
+}
+
+void (Hud_Frame)(double time)
+{
+	oClientDll.pHudFrame(time);
+	VisClockFrame(time);
 }
 
 int(Hud_Redraw)(float f, int force)
@@ -1199,6 +1285,7 @@ void init_patchers()
 		ao.FindPatternIDA("hw.dll", "55 8B EC A1 ?? ?? ?? ?? 8B 4D 08 8B"));
 
 	HookEngineMsg("svc_timescale", Parse_Timescale);
+	Parse_Time_Orig = HookEngineMsg("svc_time", Parse_Time);
 
 	CreateInterfaceFn HW_Factory = CaptureFactory("hw.dll");
 	g_pISurface = (vgui::ISurface*)(CaptureInterface(HW_Factory, VGUI_SURFACE_INTERFACE_VERSION));
@@ -1207,6 +1294,8 @@ void init_patchers()
 
 	patches.push_back(std::make_unique<MPatch<HUD_REDRAW_FUNC>>(
 		gClientDll->pHudRedrawFunc, &Hud_Redraw, 4));
+	patches.push_back(std::make_unique<MPatch<HUD_FRAME_FUNC>>(
+		gClientDll->pHudFrame, &Hud_Frame, 4));
 #if 1
 	auto game = ao.FindPatternIDA("hw.dll", "8B 0D *?? ?? ?? ?? 8B 11 FF 52 ?? 84 C0 75 1C");
 	auto appactive = (*reinterpret_cast<void***>(*(DWORD*)game) + 10);

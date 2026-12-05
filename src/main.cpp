@@ -219,6 +219,7 @@ public:
   float client_frames[k_MaxClientFrames]{};
   size_t client_frame_count = 0;
   uint32_t client_frames_packet = 0; // bumped with every packet, 0 = no frames recorded yet
+  unsigned char client_msec[k_MaxClientFrames]{}; // hbf_gait_log: msec of those frames as the client sent them
   uint32_t gait_packet[32]{}; // per player: packet whose frames already drove its gait
 
   // hbf_view_clock: the client's view time runs with its frames, not in steps with the packets
@@ -260,6 +261,8 @@ public:
     uint32_t packet; // newest packet the client had
     float length; // seconds, the frame's clock step
     bool valid;
+    char event; // hbf_gait_log: 's' the clock started from the estimate, 'l' it lost track and started again,
+                // 'j' it took the packet's time (more than 0.1 s off it)
   };
   client_render_s renders[k_MaxClientFrames]{};
   client_render_s clock_frame{}; // the latest frame
@@ -286,6 +289,11 @@ public:
   char gait_mark_label[16]{}; // hbf_mark's argument: hitb or anim from hitbox_vis (what looked wrong), may be empty
   gait_log_run_s gait_run[32]{}; // per player: merged updates not written yet
   char viewer_line[256]{}; // the viewer's rates as last written
+  // hbf_gait_log: client frames and packets still to write after the host entered the server or drew a frame of
+  // 50 ms or more. The client's clock moves by whole milliseconds, except when it takes a packet's time (more than
+  // 0.1 s off it): only then is its part of a millisecond set. These lines show whether the server can know it
+  int clock_trace_frames = 0;
+  int clock_trace_packets = 0;
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
   void add_history(int id, uint32_t out_seq, entity_state_t* state, bool sent)
@@ -488,6 +496,7 @@ public:
       renders_valid = renders_valid && clock_frame.valid;
 
       double time = estimate;
+      char event = clock_frame.valid ? 0 : 's';
 
       if (clock_frame.valid)
       {
@@ -495,7 +504,10 @@ public:
 
         // lost track (frames missing): start again
         if (fabs(time - estimate) > 0.05)
+        {
           time = estimate;
+          event = 'l';
+        }
       }
       clock_correct = false;
 
@@ -508,6 +520,7 @@ public:
         if (fabs(delta) > 0.1)
         {
           time = sent.second;
+          event = 'j';
         }
         else
         {
@@ -515,7 +528,7 @@ public:
           clock_correct = fabs(clock_correction) < fabs(delta);
         }
       }
-      clock_frame = { time, packet, float(length), true };
+      clock_frame = { time, packet, float(length), true, event };
 
       // the picture this frame's command was aimed at: drawn in this frame, after the command
       renders[i] = clock_frame;
@@ -852,6 +865,10 @@ gait_frames_s* g_gait_frames = nullptr;
 
 constexpr int k_ObsInEye = 4; // OBS_IN_EYE
 
+void GaitLogWrite(const char* text, bool console);
+const char* GaitLogName(int id);
+void GaitLogClock(int host_id, uint32_t sequence, uint32_t ack, bool simulated);
+
 // remembers how long each client frame of this packet lasted: every usercmd is one client frame
 void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup, int numcmds)
 {
@@ -872,7 +889,10 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
     processor.rate_frame_seconds += msec * 0.001;
 
     if (processor.client_frame_count < AnimProcessor::k_MaxClientFrames)
+    {
+      processor.client_msec[processor.client_frame_count] = msec;
       processor.client_frames[processor.client_frame_count++] = float((phf_view_clock->value ? length_ms : msec) * 0.001);
+    }
   };
 
   // same order the engine runs them in (SV_ParseMove): lost commands first, then the new ones
@@ -901,6 +921,10 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
     processor.simulate_client_clock(host_client->netchan.incoming_acknowledged, view_ahead, std::max(0.0f, host_client->latency),
       api->GetServerTime());
   }
+
+  if (phf_gait_log->value)
+    GaitLogClock(host_id, uint32_t(host_client->netchan.incoming_sequence),
+      uint32_t(host_client->netchan.incoming_acknowledged), phf_view_clock->value >= 2 && processor.clock_frame.valid);
 
   // client rates for hbf_gait_log
   const double now = api->GetRealTime();
@@ -992,6 +1016,20 @@ void (PutInServer)(edict_t* pEntity)
 
   auto m_RequestId = MAKE_REQUESTID(PLID);
   PlayerAnimProcessor[host_id - 1] = {};
+
+  // hbf_gait_log: the spawn message tells the client the server's time (svc_time, SV_WriteSpawn right after this)
+  const auto spawned = api->GetClient(host_id - 1);
+
+  if (phf_gait_log->value && spawned && !spawned->fakeclient)
+  {
+    PlayerAnimProcessor[host_id - 1].clock_trace_frames = 3000;
+    PlayerAnimProcessor[host_id - 1].clock_trace_packets = 3000;
+
+    char text[160];
+    snprintf(text, sizeof(text), "[%.3f] ck %s spawn svc %.6f out %u\n", gpGlobals->time, GaitLogName(host_id - 1),
+      double(float(api->GetServerTime())), unsigned(spawned->netchan.outgoing_sequence));
+    GaitLogWrite(text, false);
+  }
   cvar_requests[m_RequestId] = &PlayerAnimProcessor[host_id - 1];
   g_engfuncs.pfnQueryClientCvarValue2(pEntity, "hbf_debug_vis", m_RequestId);
   RETURN_META(MRES_IGNORED);
@@ -1430,6 +1468,66 @@ void GaitLogViewer(int host_id)
   char text[sizeof(line) + 32];
   snprintf(text, sizeof(text), "[%.3f] viewer %s\n", gpGlobals->time, line);
   GaitLogWrite(text, true);
+}
+
+// hbf_gait_log: the client frames of the latest packet and the clock run over them (simulated), while a trace is on
+// or when the clock started again. A frame: the packet's sequence - frames after it in the packet
+void GaitLogClock(int host_id, uint32_t sequence, uint32_t ack, bool simulated)
+{
+  auto& processor = PlayerAnimProcessor[host_id];
+
+  for (size_t i = 0; i < processor.client_frame_count; i++)
+  {
+    if (processor.client_msec[i] >= 50)
+    {
+      processor.clock_trace_frames = std::max(processor.clock_trace_frames, 1500);
+      processor.clock_trace_packets = std::max(processor.clock_trace_packets, 1500);
+    }
+  }
+
+  for (size_t i = 0; i < processor.client_frame_count; i++)
+  {
+    const auto& render = processor.renders[i];
+    const char event = simulated ? render.event : 0;
+
+    if (processor.clock_trace_frames <= 0 && !event)
+      continue;
+
+    if (processor.clock_trace_frames > 0)
+      processor.clock_trace_frames--;
+
+    char clock[64] = "";
+
+    if (simulated)
+    {
+      snprintf(clock, sizeof(clock), " t %.6f pk %u%s", render.time, render.packet,
+        event == 's' ? " start" : event == 'l' ? " lost" : event == 'j' ? " jump" : "");
+    }
+
+    char text[200];
+    snprintf(text, sizeof(text), "[%.3f] ck %s %u-%u ack %u msec %u len %.4f ph %.3f%s\n", gpGlobals->time,
+      GaitLogName(host_id), sequence, unsigned(processor.client_frame_count - 1 - i), ack, processor.client_msec[i],
+      processor.client_frames[i] * 1000.0, processor.frame_phase_ms, clock);
+    GaitLogWrite(text, false);
+  }
+}
+
+// hbf_gait_log: the server's time each packet tells the host (svc_time), while its clock trace is on
+void (UpdateClientDataPost)(const edict_t* ent, int sendweapons, clientdata_t* cd)
+{
+  const int host_id = ent ? ENTINDEX(const_cast<edict_t*>(ent)) - 1 : -1;
+
+  if (phf_gait_log->value && host_id >= 0 && host_id < 32 && PlayerAnimProcessor[host_id].clock_trace_packets > 0)
+  {
+    const auto client = api->GetClient(host_id);
+    PlayerAnimProcessor[host_id].clock_trace_packets--;
+
+    char text[128];
+    snprintf(text, sizeof(text), "[%.3f] cp %s out %u svc %.6f\n", gpGlobals->time, GaitLogName(host_id),
+      client ? unsigned(client->netchan.outgoing_sequence) : 0u, double(float(api->GetServerTime())));
+    GaitLogWrite(text, false);
+  }
+  RETURN_META(MRES_IGNORED);
 }
 
 void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait, const gait_log_stats_s& stats)
