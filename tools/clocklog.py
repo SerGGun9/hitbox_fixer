@@ -7,13 +7,13 @@ hbf_gait.log: `ck <игрок> <команда>-<кадров после> ... t 
 разделяет `ck <игрок> spawn svc`. hbf_vis.log: `ct <команда> in <пакет> t <cl.time> st fr` (кадры после смены доли мс
 часов клиента). Время картинки клиента в кадре команды S: t + fr строки `ct S` (cl.time перед кадром плюс его длина).
 Для каждого входа: ошибка часов модуля по доле миллисекунды и доля кадров с ошибкой на целую мс, по отрезкам кадров
-после входа, и события часов модуля (start, enter, jump).
+после входа, и события часов модуля (start, enter — в кадре входа, ещё без часов, jump).
 """
 import re
 import statistics
 import sys
 
-CK = re.compile(r'^\[\S+\] ck \S+ (\d+)-(\d+) ack \d+ msec \d+ len \S+ ph \S+ t (\S+) pk \d+( \w+)?')
+CK = re.compile(r'^\[\S+\] ck \S+ (\d+)-(\d+) ack \d+ msec \d+ len \S+ ph \S+(?: t (\S+) pk \d+)?( \w+)?$')
 RANGES = ((0, 80), (80, 300), (300, 1000), (1000, 10 ** 9))
 
 
@@ -24,10 +24,11 @@ def module_clocks(path):
         if ' spawn svc ' in line:
             entries.append({'t': {}, 'events': []})
             continue
-        m = CK.match(line)
+        m = CK.match(line.rstrip())
         if m and entries:
             seq = int(m[1]) - int(m[2])
-            entries[-1]['t'][seq] = float(m[3]) * 1000.0
+            if m[3]:
+                entries[-1]['t'][seq] = float(m[3]) * 1000.0
             if m[4]:
                 entries[-1]['events'].append((seq, m[4].strip()))
     return entries

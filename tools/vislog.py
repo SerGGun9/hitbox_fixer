@@ -43,9 +43,12 @@ FRAME_LENGTH = 0.006921  # fps_max 144: 144.5 кадра в секунду
 
 
 def windows(path):
-    window = None
+    # hbf_vis_log 2: кадры идут подряд и после строк "[...]" (clock), окно держится до следующей строки "=="
+    window, continuous = None, False
     for line in open(path, encoding='utf-8', errors='replace'):
         line = line.rstrip('\n')
+        if line.startswith('== log start'):
+            continuous = True
         if line.startswith('== '):
             if window:
                 yield window
@@ -82,7 +85,7 @@ def windows(path):
             v = list(map(float, m.groups()))
             window['history'].append(dict(time=v[0], pos=tuple(v[1:4])))
             continue
-        if line.startswith('['):
+        if line.startswith('[') and not continuous:
             if window:
                 yield window
             window = None
@@ -96,13 +99,18 @@ def pose_of(v):
 
 
 def all_frames(path):
-    """Кадры журнала по номеру команды (окна hbf_vis_log 1 перекрываются), по возрастанию."""
-    frames = {}
+    """Кадры журнала по номеру команды (окна hbf_vis_log 1 перекрываются), по возрастанию; входы на сервер (номер
+    команды падает) — по порядку, не вперемешку."""
+    frames, connection, last = {}, 0, None
     for window in windows(path):
         for frame in window['frames']:
-            if frame['seq'] not in frames or 'server' in frame:
-                frames[frame['seq']] = frame
-    return [frames[seq] for seq in sorted(frames)]
+            if last is not None and frame['seq'] < last - 1000:
+                connection += 1
+            last = frame['seq']
+            key = (connection, frame['seq'])
+            if key not in frames or 'server' in frame:
+                frames[key] = frame
+    return [frames[key] for key in sorted(frames)]
 
 
 def gait_diff(client_gf, server_gf, gaitsequence):

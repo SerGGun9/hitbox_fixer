@@ -110,6 +110,7 @@ struct player_ent_hist_params_s
 	double framerate;
 	float sendtime; // server time of the packet that carried this state
 	int anim_cs; // animtime as the client decodes it: whole hundredths of a second
+	float sent_animtime; // animtime of the state: the engine sends it only when it differs in the state the delta is from
 	bool nointerp; // the client does not interpolate into this state: EF_NOINTERP or the player reappeared in the packets
 };
 
