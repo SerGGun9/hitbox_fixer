@@ -10,8 +10,15 @@
                                                 средняя фаза по 10 с (держится до сброса часов клиента)
   python3 tools/vislog.py cmds hbf_vis.log      cl_cmdrate ниже fps: ошибка часов модуля в кадре команды по тому,
                                                 в каких кадрах команды пришёл пакет (N — пришёл, . — нет)
+  python3 tools/vislog.py hb hbf_vis.log        хитбоксы сервера против клиента по частям тела (дальний угол
+                                                коробки, юниты): доли кадров и эпизоды больше 2 юнитов
+  python3 tools/vislog.py pose hbf_vis.log      верх тела: кадры, где у сервера другая анимация, её кадр,
+                                                переход из прошлой анимации, наклон или контроллеры
+  python3 tools/vislog.py gait hbf_vis.log      ноги: смены анимации ног с фазой у обеих сторон (где рождается
+                                                сдвиг фазы) и кадры, где клиент двигал ноги не один раз
 
 Окно журнала: строка "== причина", кадры (по одному на команду), затем строки "ph" — история позиций движка.
+С hbf_vis_log 2 кадры пишутся все подряд, а строка "== причина at <номер команды>" только отмечает событие.
 """
 import math
 import re
@@ -21,6 +28,12 @@ import sys
 FRAME = re.compile(r'^(\d+) ([\d.]+) pkt (\d+) \| pos (\S+) (\S+) (\S+) body (\S+) legs (\S+) gf (\S+) turn (\S+) '
                    r'seq (\d+)/(\d+) \| msg (\S+) anim (\S+) ph (\S+) (\S+)(.*)$')
 SERVER = re.compile(r'sv (\S+) ms pos (\S+) (\S+) (\S+) legs (\S+) \((\S+)\) gf (\S+)')
+POSE = r'(-?\d+) f (\S+) prev (-?\d+) s (\S+) bl (\d+) (\d+) ct (\d+) (\d+) (\d+) (\d+)'
+CLIENT_POSE = re.compile(r'\| up ' + POSE + r' \| gait x(\d+) dt (\S+) from (\S+)')
+SERVER_POSE = re.compile(r'svup ' + POSE + r' gseq (-?\d+)')
+HITBOXES = re.compile(r'\| hb (\S+) (\S+) (\S+) (\S+) (\S+)')
+PARTS = ('голова', 'грудь', 'живот', 'руки', 'ноги')
+GAIT_FRAMES = {1: 61, 2: 31, 3: 33, 4: 37, 5: 31, 6: 61, 7: 61}  # кадров в анимациях ног моделей CS (idle1 ... longjump)
 HISTORY = re.compile(r'^ph (\S+) pos (\S+) (\S+) (\S+) yaw (\S+)')
 EXTRAP_MAX = 1.2
 FRAME_LENGTH = 0.006921  # fps_max 144: 144.5 кадра в секунду
@@ -43,11 +56,22 @@ def windows(path):
             frame = dict(seq=int(g[0]), time=float(g[1]), packet=int(g[2]), pos=tuple(map(float, g[3:6])),
                          body=float(g[6]), legs=float(g[7]), gf=float(g[8]), turn=float(g[9]), sequence=int(g[10]),
                          gaitsequence=int(g[11]), msg=float(g[12]), anim=float(g[13]), ph=float(g[14]))
+            c = CLIENT_POSE.search(g[16])
+            if c:
+                frame['pose'] = pose_of(c.groups())
+                frame['gait'] = dict(calls=int(c[11]), dt=float(c[12]), before=float(c[13]))
             s = SERVER.search(g[16])
             if s:
                 v = s.groups()
                 frame['server'] = dict(clock_ms=float(v[0]), dpos=tuple(map(float, v[1:4])), legs=float(v[4]),
                                        dlegs=float(v[5]), gf=float(v[6]))
+                sp = SERVER_POSE.search(g[16])
+                if sp:
+                    frame['server']['pose'] = pose_of(sp.groups())
+                    frame['server']['gaitsequence'] = int(sp[11])
+                hb = HITBOXES.search(g[16])
+                if hb:
+                    frame['server']['hb'] = tuple(map(float, hb.groups()))
             window['frames'].append(frame)
             continue
         m = HISTORY.match(line)
@@ -61,6 +85,27 @@ def windows(path):
             window = None
     if window:
         yield window
+
+
+def pose_of(v):
+    return dict(sequence=int(v[0]), frame=float(v[1]), prev=int(v[2]), blend=float(v[3]),
+                blending=(int(v[4]), int(v[5])), controller=tuple(int(x) for x in v[6:10]))
+
+
+def all_frames(path):
+    """Кадры журнала по номеру команды (окна hbf_vis_log 1 перекрываются), по возрастанию."""
+    frames = {}
+    for window in windows(path):
+        for frame in window['frames']:
+            if frame['seq'] not in frames or 'server' in frame:
+                frames[frame['seq']] = frame
+    return [frames[seq] for seq in sorted(frames)]
+
+
+def gait_diff(client_gf, server_gf, gaitsequence):
+    frames = GAIT_FRAMES.get(gaitsequence, 0)
+    d = server_gf - client_gf
+    return d - frames * math.floor(d / frames + 0.5) if frames else d
 
 
 def interp_of(window):
@@ -179,8 +224,101 @@ def cmd_cmds(path):
               f'(sd {statistics.pstdev(v):.2f}), |sv| > 1.5 мс: {off:.0f}%')
 
 
+def cmd_hb(path):
+    """Эпизод — кадры подряд, где хоть одна часть дальше 2 юнитов; печатается худший кадр эпизода."""
+    frames = [f for f in all_frames(path) if 'hb' in f.get('server', {}) and f['sequence'] <= 100]
+    if not frames:
+        print(f'{path}: нет кадров со сравнением хитбоксов (нужны hbf_debug 2 и hitbox_fix 2.0.4.5)')
+        return
+    for i, name in enumerate(PARTS):
+        v = [f['server']['hb'][i] for f in frames]
+        print(f'{path}: {name:6} кадров {len(v)}, > 1 юн. {100.0 * sum(x > 1 for x in v) / len(v):4.1f}%, '
+              f'> 2 юн. {100.0 * sum(x > 2 for x in v) / len(v):4.1f}%, > 5 юн. {100.0 * sum(x > 5 for x in v) / len(v):4.1f}%, '
+              f'медиана {statistics.median(v):.2f}, худшее {max(v):.2f}')
+    episodes = []
+    for f in frames:
+        if max(f['server']['hb']) <= 2:
+            continue
+        if episodes and f['seq'] - episodes[-1][-1]['seq'] <= 20:
+            episodes[-1].append(f)
+        else:
+            episodes.append([f])
+    print(f'{path}: эпизодов больше 2 юнитов {len(episodes)}')
+    for episode in episodes[:60]:
+        worst = max(episode, key=lambda e: max(e['server']['hb']))
+        hb = worst['server']['hb']
+        sv = worst['server']
+        why = f"ноги {sv['dlegs']:+.1f}°, фаза ног {gait_diff(worst['gf'], sv['gf'], worst['gaitsequence']):+.2f}, "               f"сдвиг {max(abs(x) for x in sv['dpos']):.2f}, часы {sv['clock_ms']:+.2f} мс"
+        if 'pose' in sv and 'pose' in worst:
+            cp, spo = worst['pose'], sv['pose']
+            why += f", верх {cp['sequence']}/{spo['sequence']} кадр {cp['frame']:.1f}/{spo['frame']:.1f}"
+        print(f"  {episode[0]['time']:9.3f} команды {episode[0]['seq']}-{episode[-1]['seq']} ({len(episode)}): "
+              f"{PARTS[hb.index(max(hb))]} {max(hb):.1f} юн. | {why} | анимации клиента {worst['sequence']}/{worst['gaitsequence']}")
+
+
+def cmd_pose(path):
+    """Верх тела клиента против сервера в одном кадре."""
+    counts = {}
+    shown = 0
+    for f in all_frames(path):
+        sv = f.get('server', {})
+        if 'pose' not in sv or 'pose' not in f or f['sequence'] > 100:
+            continue
+        c, s = f['pose'], sv['pose']
+        diffs = []
+        if c['sequence'] != s['sequence']:
+            diffs.append('анимация')
+        elif abs(c['frame'] - s['frame']) > 1.0:
+            diffs.append('кадр')
+        if abs(c['blend'] - s['blend']) > 0.1:
+            diffs.append('переход')
+        if abs(c['blending'][1] - s['blending'][1]) > 2:
+            diffs.append('наклон')
+        if max(abs(a - b) for a, b in zip(c['controller'], s['controller'])) > 2:
+            diffs.append('контроллеры')
+        counts['кадров'] = counts.get('кадров', 0) + 1
+        for d in diffs:
+            counts[d] = counts.get(d, 0) + 1
+        if diffs and shown < 40:
+            shown += 1
+            print(f"  {f['time']:9.3f} {f['seq']}: {', '.join(diffs)} | клиент {c['sequence']} кадр {c['frame']:.2f} "
+                  f"прошлая {c['prev']} ({c['blend']:.2f}) bl {c['blending']} ct {c['controller']} | сервер {s['sequence']} "
+                  f"кадр {s['frame']:.2f} прошлая {s['prev']} ({s['blend']:.2f}) bl {s['blending']} ct {s['controller']}")
+    print(f'{path}: ' + ', '.join(f'{k} {v}' for k, v in counts.items()))
+
+
+def cmd_gait(path):
+    """Смена анимации ног у клиента или сервера: фаза у обеих сторон до и после (переход через ноль цикла даёт
+    сдвиг на целый цикл старой анимации). Затем кадры, где клиент двигал ноги не один раз или шагом не длины кадра."""
+    frames = all_frames(path)
+    previous = None
+    for f in frames:
+        sv = f.get('server')
+        if not sv or 'gaitsequence' not in sv:
+            continue
+        if previous and previous['seq'] >= f['seq'] - 4 and (
+                f['gaitsequence'] != previous['gaitsequence'] or sv['gaitsequence'] != previous['server']['gaitsequence']):
+            pv = previous['server']
+            print(f"  {f['time']:9.3f} {f['seq']}: ноги клиента {previous['gaitsequence']}->{f['gaitsequence']} "
+                  f"фаза {previous['gf']:.2f}->{f['gf']:.2f} | сервера {pv['gaitsequence']}->{sv['gaitsequence']} "
+                  f"фаза {pv['gf']:.2f}->{sv['gf']:.2f} | разница {gait_diff(previous['gf'], pv['gf'], previous['gaitsequence']):+.2f}"
+                  f"->{gait_diff(f['gf'], sv['gf'], f['gaitsequence']):+.2f}")
+        previous = f
+    odd = [f for f in frames if 'gait' in f and f['gaitsequence'] and f['sequence'] <= 100 and
+           (f['gait']['calls'] != 1 or abs(f['gait']['dt'] - FRAME_LENGTH * 1000) > 1.5)]
+    calls = {}
+    for f in frames:
+        if 'gait' in f and f['gaitsequence']:
+            calls[f['gait']['calls']] = calls.get(f['gait']['calls'], 0) + 1
+    print(f'{path}: обновлений ног за кадр (кадров): ' + ', '.join(f'x{k}: {v}' for k, v in sorted(calls.items())))
+    for f in odd[:30]:
+        print(f"  {f['time']:9.3f} {f['seq']}: x{f['gait']['calls']} шаг {f['gait']['dt']:.2f} мс, "
+              f"фаза {f['gait']['before']:.2f}->{f['gf']:.2f}, ноги {f['sequence']}/{f['gaitsequence']}")
+
+
 if __name__ == '__main__':
-    commands = {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock, 'phase': cmd_phase, 'cmds': cmd_cmds}
+    commands = {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock, 'phase': cmd_phase, 'cmds': cmd_cmds,
+                'hb': cmd_hb, 'pose': cmd_pose, 'gait': cmd_gait}
     if len(sys.argv) < 3 or sys.argv[1] not in commands:
         print(__doc__)
         sys.exit(1)

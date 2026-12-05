@@ -45,6 +45,15 @@ public:
 		buffer.PutFloat(m_flGaitMovement);
 		buffer.PutFloat(m_clTime);
 		buffer.PutFloat(m_clOldTime);
+		// version 2: what the bones were set up from, for hbf_vis.log
+		buffer.PutShort(short(sequence));
+		buffer.PutFloat(float(f));
+		buffer.PutShort(short(prevsequence));
+		buffer.PutFloat(prevframe);
+		buffer.PutFloat(sequencetime);
+		buffer.Put(blending, sizeof(blending));
+		buffer.Put(controller, sizeof(controller));
+		buffer.PutShort(short(gaitsequence));
 		buffer.PutUnsignedInt(num_bones);
 		if (num_bones)
 		{
@@ -52,7 +61,7 @@ public:
 		}
 
 	}
-	void unpack_params(CUtlBuffer& buffer, float (*bone_transform)[MAXSTUDIOBONES][3][4], size_t& num_bones)
+	void unpack_params(CUtlBuffer& buffer, float (*bone_transform)[MAXSTUDIOBONES][3][4], size_t& num_bones, int version)
 	{
 		gaitframe = buffer.GetFloat();
 		gaityaw = buffer.GetFloat();
@@ -62,6 +71,17 @@ public:
 		m_flGaitMovement = buffer.GetFloat();
 		m_clTime = buffer.GetFloat();
 		m_clOldTime = buffer.GetFloat();
+		if (version >= 2)
+		{
+			sequence = buffer.GetShort();
+			f = buffer.GetFloat();
+			prevsequence = buffer.GetShort();
+			prevframe = buffer.GetFloat();
+			sequencetime = buffer.GetFloat();
+			buffer.Get(blending, sizeof(blending));
+			buffer.Get(controller, sizeof(controller));
+			gaitsequence = buffer.GetShort();
+		}
 		num_bones = buffer.GetUnsignedInt();
 		if (num_bones)
 		{

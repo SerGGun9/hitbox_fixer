@@ -2408,8 +2408,8 @@ void (SendDebugInfo)(size_t player_index)
   for (size_t kept = players.size();; kept--)
   {
     CUtlBuffer buffer;
-    // 1st version
-    buffer.PutChar(0x1);
+    // version 2: with the pose the bones were set up from (shared.h)
+    buffer.PutChar(0x2);
     for (size_t n = 0; n < players.size(); n++)
     {
       const auto& player = players[n];

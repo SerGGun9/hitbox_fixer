@@ -81,7 +81,25 @@ struct extra_player_info
 
 // hbf_vis_log: what the client drew for a player on each frame and what the server computed for the same frame
 // (its data comes back with the acknowledgement of that frame's command). hbf_vis.log gets the offset of the
-// server's clock every 10 s and every frame around a spawn, a mismatch and hbf_vis_mark
+// server's clock every 10 s and every frame around a spawn, a mismatch and a mark (hbf_mark_hitb, hbf_mark_anim);
+// hbf_vis_log 2: every frame, and one line per event
+
+// the upper body: the main sequence, its frame, the blend out of the previous sequence (0.2 s), the pitch blend and
+// the spine controllers
+struct vis_pose_s
+{
+	int sequence;
+	float frame;
+	int prevsequence;
+	float blend; // weight of the previous sequence, 0: no blend
+	unsigned char blending[2];
+	unsigned char controller[4];
+};
+
+// hitbox groups compared per part: head, chest, stomach, arms, legs
+const int vis_parts[8] = { -1, 0, 1, 2, 3, 3, 4, 4 };
+const char* const vis_part_names[5] = { "head", "chest", "stomach", "arms", "legs" };
+
 struct vis_frame_s
 {
 	int seq; // outgoing sequence of the frame's command, 0: no frame
@@ -98,11 +116,26 @@ struct vis_frame_s
 	float msg_time; // the newest state: time of its packet
 	float animtime;
 	float ph_time[2]; // the two newest entries of the position history the engine interpolates on
+	vis_pose_s pose; // the upper body as the client set up its bones
 	bool server; // the server's data for this frame arrived
 	double server_cltime;
 	vec3_t server_origin;
 	float server_gaityaw;
 	float server_gaitframe;
+	bool server_pose_valid; // the server sent its pose (hitbox_fix 2.0.4.5 and later)
+	vis_pose_s server_pose;
+	int server_gaitsequence;
+	bool hitboxes_valid; // both bone sets were there
+	float hitboxes[5]; // farthest corner of a hitbox from its place on the client, per part (vis_parts), units
+};
+
+// hbf_vis_log: the client's StudioProcessGait calls of a frame: how often the legs advanced and by which step
+struct vis_gait_s
+{
+	int seq;
+	int calls;
+	float dt_ms; // m_clTime - m_clOldTime of the last call
+	float gaitframe_before; // before the first call
 };
 
 struct vis_player_s
@@ -113,6 +146,11 @@ struct vis_player_s
 	int matching; // compared frames in a row that match, while a mismatch lasts
 	double next_dump; // client time before which a mismatch is not logged again
 	bool dead;
+	vis_gait_s gait[64];
+	studiohdr_t* client_header; // the model the client draws: its hitboxes on the client's bones
+	studiohdr_t* server_header; // the entity's model: its hitboxes on the server's bones (as the red ones are drawn)
+	int written; // hbf_vis_log 2: the newest frame written
+	float history_written; // hbf_vis_log 2: the newest entry of the position history written
 };
 
 struct vis_clock_s
@@ -155,7 +193,99 @@ float VisAngleDiff(float a, float b)
 	return d;
 }
 
-// every frame of the player between its 48 last commands, the newest last
+// the frame of the main sequence at the client's time (CStudioModelRenderer::StudioEstimateFrame, as the module has it)
+float VisEstimateFrame(const mstudioseqdesc_t* pseqdesc, float frame, float animtime, float framerate, double cltime)
+{
+	const int frames = pseqdesc->numframes;
+	double f = frames > 1 ? frame * (frames - 1) / 256.0 : 0.0;
+
+	if (cltime >= animtime)
+		f += (cltime - animtime) * framerate * pseqdesc->fps;
+
+	if (pseqdesc->flags & STUDIO_LOOPING)
+	{
+		if (frames > 1)
+			f -= int(f / (frames - 1)) * (frames - 1);
+
+		if (f < 0)
+			f += frames - 1;
+	}
+	else
+	{
+		if (f >= frames - 1.001)
+			f = frames - 1.001;
+
+		if (f < 0)
+			f = 0;
+	}
+	return float(f);
+}
+
+// weight of the previous sequence: the bones blend out of it for 0.2 s after the sequence changed
+float VisSequenceBlend(float sequencetime, double cltime)
+{
+	return sequencetime && sequencetime + 0.2 > cltime ? float(1.0 - (cltime - sequencetime) / 0.2) : 0.0f;
+}
+
+vis_pose_s VisClientPose(const cl_entity_t* ent, studiohdr_t* header, double cltime)
+{
+	vis_pose_s pose{};
+	pose.sequence = ent->curstate.sequence;
+	pose.prevsequence = ent->latched.prevsequence;
+	pose.blend = VisSequenceBlend(ent->latched.sequencetime, cltime);
+	memcpy(pose.blending, ent->curstate.blending, sizeof(pose.blending));
+	memcpy(pose.controller, ent->curstate.controller, sizeof(pose.controller));
+
+	if (header && pose.sequence >= 0 && pose.sequence < header->numseq)
+	{
+		const auto pseqdesc = (mstudioseqdesc_t*)((byte*)header + header->seqindex) + pose.sequence;
+		pose.frame = VisEstimateFrame(pseqdesc, ent->curstate.frame, ent->curstate.animtime, ent->curstate.framerate, cltime);
+	}
+	return pose;
+}
+
+// one frame: what the client drew and how its legs advanced (StudioProcessGait calls, the last step, the gait frame
+// before them), the server's data for the same frame, and how far the server's hitboxes were from the client's
+void VisWriteFrame(int player, int seq)
+{
+	const auto& p = vis_players[player];
+	const auto& f = p.frames[seq & 63];
+	const auto& g = p.gait[seq & 63];
+	const bool gait = g.seq == seq;
+	char server[400] = "";
+
+	if (f.server)
+	{
+		int n = snprintf(server, sizeof(server), " | sv %+.2f ms pos %+.3f %+.3f %+.3f legs %.1f (%+.1f) gf %.2f",
+			(f.cltime - f.server_cltime) * 1000.0, f.server_origin[0] - f.origin[0], f.server_origin[1] - f.origin[1],
+			f.server_origin[2] - f.origin[2], f.server_gaityaw, VisAngleDiff(f.server_gaityaw, f.gaityaw), f.server_gaitframe);
+
+		if (f.server_pose_valid)
+		{
+			const auto& sp = f.server_pose;
+			n += snprintf(server + n, sizeof(server) - n, " svup %d f %.2f prev %d s %.2f bl %d %d ct %d %d %d %d gseq %d",
+				sp.sequence, sp.frame, sp.prevsequence, sp.blend, sp.blending[0], sp.blending[1], sp.controller[0],
+				sp.controller[1], sp.controller[2], sp.controller[3], f.server_gaitsequence);
+		}
+		if (f.hitboxes_valid)
+		{
+			snprintf(server + n, sizeof(server) - n, " | hb %.2f %.2f %.2f %.2f %.2f",
+				f.hitboxes[0], f.hitboxes[1], f.hitboxes[2], f.hitboxes[3], f.hitboxes[4]);
+		}
+	}
+	const auto& cp = f.pose;
+	VisWrite("%d %.5f pkt %d | pos %.3f %.3f %.3f body %.1f legs %.1f gf %.2f turn %.2f seq %d/%d"
+		" | msg %.4f anim %.4f ph %.4f %.4f | up %d f %.2f prev %d s %.2f bl %d %d ct %d %d %d %d"
+		" | gait x%d dt %.2f from %.2f%s\n",
+		seq, f.cltime, f.packet, f.origin[0], f.origin[1], f.origin[2], f.body_yaw, f.gaityaw, f.gaitframe,
+		f.yaw_speed, f.sequence, f.gaitsequence, f.msg_time, f.animtime, f.ph_time[0], f.ph_time[1],
+		cp.sequence, cp.frame, cp.prevsequence, cp.blend, cp.blending[0], cp.blending[1], cp.controller[0],
+		cp.controller[1], cp.controller[2], cp.controller[3], gait ? g.calls : 0, gait ? g.dt_ms : 0.0f,
+		gait ? g.gaitframe_before : 0.0f, server);
+}
+
+// an event. hbf_vis_log 1: with every frame of the player between its 48 last commands, the newest last, and the
+// position history the engine interpolated them on; hbf_vis_log 2 writes those anyway, the line marks the moment
 void VisDump(int player, const char* reason)
 {
 	const auto& p = vis_players[player];
@@ -164,6 +294,11 @@ void VisDump(int player, const char* reason)
 	VisWrite("== %s, player %d, ex_interp %.3f, cl_updaterate %.0f\n", reason, player + 1,
 		oEngine.pfnGetCvarFloat("ex_interp"), oEngine.pfnGetCvarFloat("cl_updaterate"));
 
+	if (hbf_vis_log->value >= 2)
+	{
+		fflush(vis_log);
+		return;
+	}
 	double window_start = 0;
 
 	for (int seq = last - 47; seq <= last; seq++)
@@ -176,21 +311,9 @@ void VisDump(int player, const char* reason)
 		if (!window_start)
 			window_start = f.cltime;
 
-		char server[200] = "";
-
-		if (f.server)
-		{
-			snprintf(server, sizeof(server), " | sv %+.2f ms pos %+.3f %+.3f %+.3f legs %.1f (%+.1f) gf %.2f",
-				(f.cltime - f.server_cltime) * 1000.0, f.server_origin[0] - f.origin[0], f.server_origin[1] - f.origin[1],
-				f.server_origin[2] - f.origin[2], f.server_gaityaw, VisAngleDiff(f.server_gaityaw, f.gaityaw), f.server_gaitframe);
-		}
-		VisWrite("%d %.5f pkt %d | pos %.3f %.3f %.3f body %.1f legs %.1f gf %.2f turn %.2f seq %d/%d"
-			" | msg %.4f anim %.4f ph %.4f %.4f%s\n",
-			seq, f.cltime, f.packet, f.origin[0], f.origin[1], f.origin[2], f.body_yaw, f.gaityaw, f.gaitframe,
-			f.yaw_speed, f.sequence, f.gaitsequence, f.msg_time, f.animtime, f.ph_time[0], f.ph_time[1], server);
+		VisWriteFrame(player, seq);
 	}
 
-	// the position history the engine interpolated these frames on, oldest first
 	const auto ent = oEngine.GetEntityByIndex(player + 1);
 
 	if (ent)
@@ -204,6 +327,65 @@ void VisDump(int player, const char* reason)
 		}
 	}
 	fflush(vis_log);
+}
+
+// hbf_vis_log 2: the frames old enough for the server's data to have come back (16 commands), and the new entries of
+// the position history
+void VisWriteContinuous(int player, const cl_entity_t* ent)
+{
+	auto& p = vis_players[player];
+	const int upto = cls->netchan.outgoing_sequence - 16;
+	int seq = p.written + 1;
+
+	if (!p.written)
+	{
+		char reason[32];
+		snprintf(reason, sizeof(reason), "log start at %d", cls->netchan.outgoing_sequence);
+		VisDump(player, reason);
+	}
+	if (seq > upto || upto - seq > 47)
+		seq = upto - 47;
+
+	for (; seq <= upto; seq++)
+	{
+		if (p.frames[seq & 63].seq == seq)
+			VisWriteFrame(player, seq);
+	}
+	p.written = upto;
+
+	// a new map starts the time again
+	if (ent->ph[ent->current_position & HISTORY_MASK].animtime < p.history_written - 1.0f)
+		p.history_written = 0;
+
+	for (int i = ent->current_position - HISTORY_MASK; i <= ent->current_position; i++)
+	{
+		const auto& ph = ent->ph[i & HISTORY_MASK];
+
+		if (ph.animtime > p.history_written)
+		{
+			VisWrite("ph %.5f pos %.3f %.3f %.3f yaw %.1f\n", ph.animtime, ph.origin[0], ph.origin[1], ph.origin[2], ph.angles[1]);
+			p.history_written = ph.animtime;
+		}
+	}
+}
+
+// the client advanced the legs of a player (StudioProcessGait): counted per frame
+void VisGaitProcessed(int player, float gaitframe_before, double dt)
+{
+	if (!hbf_vis_log || !hbf_vis_log->value || player < 0 || player >= 32)
+		return;
+
+	const int seq = cls->netchan.outgoing_sequence;
+	auto& g = vis_players[player].gait[seq & 63];
+
+	if (g.seq != seq)
+	{
+		g = {};
+		g.seq = seq;
+		g.gaitframe_before = gaitframe_before;
+	}
+	g.calls++;
+	g.dt_ms = float(dt * 1000.0);
 }
 
 void VisRecordFrame(int player, cl_entity_t* ent, studiohdr_t* header, double cltime)
@@ -240,6 +422,14 @@ void VisRecordFrame(int player, cl_entity_t* ent, studiohdr_t* header, double cl
 	f.animtime = ent->curstate.animtime;
 	f.ph_time[0] = ent->ph[ent->current_position & HISTORY_MASK].animtime;
 	f.ph_time[1] = ent->ph[(ent->current_position - 1) & HISTORY_MASK].animtime;
+	f.pose = VisClientPose(ent, header, cltime);
+
+	const auto server_model = g_pStudio->GetModelByIndex(ent->curstate.modelindex);
+	p.client_header = header;
+	p.server_header = server_model ? (studiohdr_t*)g_pStudio->Mod_Extradata(server_model) : nullptr;
+
+	if (hbf_vis_log->value >= 2)
+		VisWriteContinuous(player, ent);
 
 	const bool dead = f.sequence > 100;
 
@@ -249,11 +439,71 @@ void VisRecordFrame(int player, cl_entity_t* ent, studiohdr_t* header, double cl
 	p.dead = dead;
 
 	if (p.spawn_countdown && !--p.spawn_countdown)
-		VisDump(player, "spawn");
+	{
+		char reason[32];
+		snprintf(reason, sizeof(reason), "spawn at %d", seq);
+		VisDump(player, reason);
+	}
+}
+
+// how far each part's hitboxes on the server's bones are from the same hitboxes on the client's bones of the frame:
+// the farthest of the 8 corners. Bones the server did not send (players that did not fit) are left out
+bool VisCompareHitboxes(int player, int seq, float (&parts)[5])
+{
+	const auto& p = vis_players[player];
+	auto& e = extra_info[player];
+
+	if (!p.client_header || !p.server_header || !e.num_bones)
+		return false;
+
+	const auto client_boxes = (mstudiobbox_t*)((byte*)p.client_header + p.client_header->hitboxindex);
+	const auto server_boxes = (mstudiobbox_t*)((byte*)p.server_header + p.server_header->hitboxindex);
+	const int count = min(p.client_header->numhitboxes, p.server_header->numhitboxes);
+	bool compared = false;
+
+	for (auto& part : parts)
+		part = 0.0f;
+
+	for (int i = 0; i < count; i++)
+	{
+		const auto& cb = client_boxes[i];
+		const auto& sb = server_boxes[i];
+
+		// hitbox 20 is the shield
+		if (i == 20 || sb.group < 0 || sb.group >= 8 || vis_parts[sb.group] < 0 || sb.bone < 0 || size_t(sb.bone) >= e.num_bones ||
+			cb.bone < 0 || cb.bone >= 128)
+			continue;
+
+		auto& server_bone = e.bone_transform[sb.bone];
+
+		if (!server_bone[0][0] && !server_bone[0][1] && !server_bone[0][2])
+			continue;
+
+		float farthest = 0.0f;
+
+		for (int j = 0; j < 8; j++)
+		{
+			vec3_t corner, client_point, server_point, delta;
+			corner[0] = (j & 1) ? cb.bbmin[0] : cb.bbmax[0];
+			corner[1] = (j & 2) ? cb.bbmin[1] : cb.bbmax[1];
+			corner[2] = (j & 4) ? cb.bbmin[2] : cb.bbmax[2];
+			VectorTransform(corner, e.bone_transform_client[seq & 63][cb.bone], client_point);
+			corner[0] = (j & 1) ? sb.bbmin[0] : sb.bbmax[0];
+			corner[1] = (j & 2) ? sb.bbmin[1] : sb.bbmax[1];
+			corner[2] = (j & 4) ? sb.bbmin[2] : sb.bbmax[2];
+			VectorTransform(corner, server_bone, server_point);
+			VectorSubtract(server_point, client_point, delta);
+			farthest = max(farthest, sqrtf(DotProduct(delta, delta)));
+		}
+		auto& part = parts[vis_parts[sb.group]];
+		part = max(part, farthest);
+		compared = true;
+	}
+	return compared;
 }
 
 // the server's data for the frame of the acknowledged command
-void VisCompare(int player, const player_anim_params_s& server)
+void VisCompare(int player, const player_anim_params_s& server, int version)
 {
 	if (!hbf_vis_log || !hbf_vis_log->value || player >= 32)
 		return;
@@ -270,6 +520,19 @@ void VisCompare(int player, const player_anim_params_s& server)
 	VectorCopy(server.m_prevgaitorigin, f.server_origin);
 	f.server_gaityaw = server.gaityaw;
 	f.server_gaitframe = server.gaitframe;
+	f.server_pose_valid = version >= 2;
+
+	if (f.server_pose_valid)
+	{
+		f.server_pose.sequence = server.sequence;
+		f.server_pose.frame = float(server.f);
+		f.server_pose.prevsequence = server.prevsequence;
+		f.server_pose.blend = VisSequenceBlend(server.sequencetime, server.m_clTime);
+		memcpy(f.server_pose.blending, server.blending, sizeof(f.server_pose.blending));
+		memcpy(f.server_pose.controller, server.controller, sizeof(f.server_pose.controller));
+		f.server_gaitsequence = server.gaitsequence;
+	}
+	f.hitboxes_valid = VisCompareHitboxes(player, seq, f.hitboxes);
 
 	// the clock: how far the server put this frame from the client's time
 	const auto& before = p.frames[(seq - 1) & 63];
@@ -319,25 +582,33 @@ void VisCompare(int player, const player_anim_params_s& server)
 		gait -= f.gait_frames * floorf(gait / f.gait_frames + 0.5f);
 
 	const float frames = fabsf(gait);
+	int worst_part = 0;
+
+	for (int i = 1; i < 5; i++)
+	{
+		if (f.hitboxes[i] > f.hitboxes[worst_part])
+			worst_part = i;
+	}
+	const float hitbox = f.hitboxes_valid ? f.hitboxes[worst_part] : 0.0f;
 
 	if (f.sequence > 100)
 		return;
 
-	if (legs > 3.0f || moved > 1.0f || frames > 3.0f)
+	if (legs > 3.0f || moved > 1.0f || frames > 3.0f || hitbox > 2.0f)
 	{
 		p.matching = 0;
 
 		if (!p.mismatch && f.cltime >= p.next_dump)
 		{
-			char reason[128];
-			snprintf(reason, sizeof(reason), "mismatch at %d: legs %+.1f, position %.2f, gait frame %+.2f",
-				seq, VisAngleDiff(f.server_gaityaw, f.gaityaw), moved, gait);
+			char reason[160];
+			snprintf(reason, sizeof(reason), "mismatch at %d: legs %+.1f, position %.2f, gait frame %+.2f, hitbox %s %.2f",
+				seq, VisAngleDiff(f.server_gaityaw, f.gaityaw), moved, gait, vis_part_names[worst_part], hitbox);
 			VisDump(player, reason);
 			p.next_dump = f.cltime + 2.0;
 		}
 		p.mismatch = true;
 	}
-	else if (p.mismatch && legs < 1.0f && moved < 0.3f && frames < 1.5f && ++p.matching >= 20)
+	else if (p.mismatch && legs < 1.0f && moved < 0.3f && frames < 1.5f && hitbox < 1.0f && ++p.matching >= 20)
 	{
 		VisWrite("[%.3f] player %d matches again\n", f.cltime, player + 1);
 		p.mismatch = false;
@@ -348,8 +619,8 @@ void VisCompare(int player, const player_anim_params_s& server)
 // and hbf_mark with the same label to the server for hbf_gait.log
 void VisMark(const char* label)
 {
-	char reason[32];
-	snprintf(reason, sizeof(reason), "hbf_mark_%s", label);
+	char reason[48];
+	snprintf(reason, sizeof(reason), "hbf_mark_%s at %d", label, cls->netchan.outgoing_sequence);
 
 	for (int player = 0; player < 32; player++)
 	{
@@ -408,6 +679,7 @@ struct CStudioModelRendererHook :public CGameStudioModelRenderer
 	inline static void(CGameStudioModelRenderer::* StudioRenderFinal_Orig)() = nullptr;
 	inline static void(CGameStudioModelRenderer::* StudioEstimateGai_Orig)(entity_state_t* pplayer) = nullptr;
 	inline static void(CGameStudioModelRenderer::* StudioYawBlend_Orig)(entity_state_t* pplayer) = nullptr;
+	inline static void(CGameStudioModelRenderer::* StudioProcessGait_Orig)(entity_state_t* pplayer) = nullptr;
 	inline static model_t* m_pWhiteSprite = nullptr;
 	inline static float m_hullcolor[8][3] =
 	{
@@ -518,6 +790,13 @@ struct CStudioModelRendererHook :public CGameStudioModelRenderer
 		{
 			oEngine.Con_Printf("POS %f %f\n", m_pCurrentEntity->angles[1], m_pPlayerInfo->gaityaw);
 		}
+	}
+	// counts how often the client advanced a player's legs in a frame and by which step (hbf_vis.log)
+	void StudioProcessGait_Hook(entity_state_t* pplayer)
+	{
+		const float before = m_pPlayerInfo ? m_pPlayerInfo->gaitframe : 0.0f;
+		(this->*StudioProcessGait_Orig)(pplayer);
+		VisGaitProcessed(m_nPlayerIndex, before, m_clTime - m_clOldTime);
 	}
 	void StudioEstimateGait_Hook(entity_state_t* pplayer)
 	{
@@ -750,8 +1029,8 @@ void Parse_Timescale()
 		uint8_t player = buf.GetUnsignedChar();
 		if (player != 0xff)
 		{
-			extra_info[player].server_anim_params.unpack_params(buf, &extra_info[player].bone_transform, extra_info[player].num_bones);
-			VisCompare(player, extra_info[player].server_anim_params);
+			extra_info[player].server_anim_params.unpack_params(buf, &extra_info[player].bone_transform, extra_info[player].num_bones, int(version));
+			VisCompare(player, extra_info[player].server_anim_params, int(version));
 		}
 	} while (buf.TellGet() < output_size);
 }
@@ -949,6 +1228,12 @@ void init_patchers()
 		 renderfinal_index,
 		&CStudioModelRendererHook::StudioRenderFinal_Hook,
 		 &CStudioModelRendererHook::StudioRenderFinal_Orig);
+
+	// StudioProcessGait, after StudioEstimateGait (23) in CStudioModelRenderer's table
+	hook_vtable(g_StudioRenderer,
+		24,
+		&CStudioModelRendererHook::StudioProcessGait_Hook,
+		&CStudioModelRendererHook::StudioProcessGait_Orig);
 
 #if 0
 	 hook_vtable(g_StudioRenderer,
