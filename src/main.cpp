@@ -259,16 +259,50 @@ public:
   {
     double time; // cl.time
     uint32_t packet; // newest packet the client had
-    float length; // seconds, the frame's clock step
+    float length; // seconds, the frame's clock step (cl.time - cl.oldtime)
     bool valid;
-    char event; // hbf_gait_log: 's' the clock started from the estimate, 'l' it lost track and started again,
-                // 'j' it took the packet's time (more than 0.1 s off it)
+    char event; // hbf_gait_log: 's' the clock started from the estimate, 'g' the client takes the first packet with
+                // the game, 'j' it takes the packet's time (more than 0.1 s off it); both from the next frame on
   };
   client_render_s renders[k_MaxClientFrames]{};
   client_render_s clock_frame{}; // the latest frame
-  bool clock_correct = false; // the latest frame got a packet: the next one moves the clock by whole milliseconds
-  double clock_correction = 0;
+  bool clock_running = false; // the clock goes on into the next frame
+  double clock_base = 0; // the client's clock in a frame minus its frame counter (below) in the frame before, seconds
+  bool clock_clamped = false; // the latest correction was cut at 7.5 ms: the client corrects again in the next frame
+  uint32_t frame_packet = 0; // the newest packet the client had in its latest frame (0: no frame yet)
   bool renders_valid = false; // every frame of the latest packet has its picture
+
+  // hbf_view_clock 2: the client's frame counter, the sum of its frame lengths (ms). msec of a frame is the whole
+  // milliseconds the counter crossed in it, and the client's frame limiter (Host_FilterTime) makes no frame shorter
+  // than 1 / (fps + 0.5) s: fps 31 while it loads, up to and including the frame that takes the first packet with the
+  // game, fps_max after it. So the counter is at least the larger of where msec puts it and the frame before plus that
+  // length: at fps 144 every frame of msec 6 instead of 7 sets this bound within 0.08 ms of the counter. The estimate
+  // is the bound plus half of the part of a millisecond the counter moves by per frame (or back by, the smaller). The
+  // client's clock keeps the counter's part of a millisecond: it moves by whole milliseconds (or by 7.5) except when it
+  // takes a packet's time (test 2026-12-06: msec of all 6000 frames, clock of 9000)
+  static inline constexpr double k_LoadingFrameMs = 1000.0 / 31.5;
+  static inline constexpr size_t k_EnterFrames = 64;
+  double counter_whole = 0; // msec added up
+  double counter_low = 0; // the bound
+  double counter_estimates[k_MaxClientFrames]{}; // in each frame of the latest packet
+  double counter_last = 0; // in the latest frame
+  double counter_step = 0; // how far it moved in the latest frame: the client's clock step in the next one
+  bool counter_valid = false;
+  double game_frame_ms = 0; // the shortest frame at the client's fps_max (0: not known yet)
+  float long_frames = 0; // share of frames longer than that by a millisecond: the client does not keep its fps_max
+  // entering the server: 1 = PutInServer (its spawn message writes the client data once more), 2 = the next client data
+  // goes into the first packet with the game, 3 = it is sent (enter_packet), 4 = the client took it
+  int enter_state = 0;
+  uint32_t enter_packet = 0;
+  // the frames after the one that took it, until fps_max is known and 64 of them are in: the counter in a later frame,
+  // less the shortest frames in between, bounds the counter in that frame from above. The bound from below, by the
+  // loading frames before it, is loose (~0.25 ms), and this frame sets the part of a millisecond of the clock
+  unsigned char enter_msec[k_EnterFrames]{};
+  size_t enter_count = 0;
+  double enter_whole = 0;
+  double enter_low = 0;
+  double enter_used = 0; // where the clock takes the counter to be in that frame
+  bool enter_settled = false;
   float gait_prev_yaw[32]{}; // per player: yaw at the end of the previous gait update
   bool gait_prev_yaw_valid[32]{};
 
@@ -352,7 +386,6 @@ public:
 
     history[id][out_seq % k_MaxHistory] = { out_seq, params };
     packet_times[out_seq % k_MaxHistory] = { out_seq, params.sendtime };
-    packet_clock_times[out_seq % k_MaxHistory] = { out_seq, double(float(server_time)) };
   }
   // hbf_view_clock: how long a client frame really lasted. msec counts whole milliseconds of the client's clock,
   // so the frame lies within 1 ms of it, shifted by how far that clock was past its last whole millisecond.
@@ -445,22 +478,113 @@ public:
     }
   }
 
-  // hbf_view_clock 2: runs the client's clock over the frames of the latest packet the way its engine does: each frame
-  // adds its length; in the frame after one that received a packet the clock moves by the whole milliseconds it was
-  // past that packet's time (at most 7.5), more than 0.1 s off it jumps to that time. The packet a frame had: the
-  // acknowledged one for the last frame of the packet, for the earlier ones the packets sent `arrival` or more before
-  // them (until it is measured: the engine's latency + 1 ms). now_clock: sv.time when the packet of frames arrived.
-  // The clock starts at the estimate; the first packet puts it within a millisecond of the client's, closer is not
-  // possible: the client's clock under a millisecond does not show in anything it sends
+  // hbf_view_clock 2: the shortest frame the client's limiter allows now (0: not known, the counter goes by msec)
+  double counter_limit() const
+  {
+    if (enter_state >= 1 && enter_state < 4)
+      return k_LoadingFrameMs;
+
+    return game_frame_ms > 0 && long_frames < 0.1f ? game_frame_ms : 0.0;
+  }
+
+  static double counter_bias(double limit)
+  {
+    if (limit <= 0)
+      return 0.5;
+
+    const double part = limit - floor(limit);
+    return 0.5 * std::min(part, 1.0 - part);
+  }
+
+  void count_frame(unsigned char msec, double limit)
+  {
+    counter_whole += msec;
+    counter_low = counter_valid ? std::max(counter_whole, counter_low + limit) : counter_whole;
+    counter_low = std::min(counter_low, counter_whole + 0.999);
+    counter_valid = true;
+  }
+
+  // the frames after the client took the first packet with the game, counted again from that frame once fps_max is
+  // known: the bound in the latest one, and where the counter was in that frame (between its bounds)
+  void count_entered(double limit)
+  {
+    double whole = enter_whole;
+    double low = enter_low;
+    double high = enter_whole + 1.0;
+
+    for (size_t k = 0; k < enter_count; k++)
+    {
+      whole += enter_msec[k];
+      low = std::min(std::max(whole, low + limit), whole + 0.999);
+      high = std::min(high, whole + 1.0 - (k + 1) * limit);
+    }
+    counter_whole = whole;
+    counter_low = low;
+
+    const double used = (enter_low + std::max(enter_low, high)) * 0.5;
+    clock_base -= (used - enter_used) * 0.001;
+    enter_used = used;
+
+    if (enter_count == 1)
+      counter_last = used;
+  }
+
+  // the counter in a frame, given the newest packet the client had in it
+  double counter_frame(unsigned char msec, uint32_t packet)
+  {
+    const double limit = counter_limit();
+
+    if (enter_state == 4 && !enter_settled)
+    {
+      if (enter_count < k_EnterFrames)
+        enter_msec[enter_count++] = msec;
+
+      if (limit > 0)
+        count_entered(limit);
+      else
+        count_frame(msec, 0.0);
+
+      enter_settled = enter_count == k_EnterFrames;
+    }
+    else
+    {
+      count_frame(msec, limit);
+    }
+
+    if (game_frame_ms > 0 && (enter_state == 0 || enter_state == 4))
+      long_frames += (float(msec > ceil(game_frame_ms)) - long_frames) * 0.05f;
+
+    const double estimate = counter_low + counter_bias(limit);
+
+    // the client takes the first packet with the game in this frame, a loading one
+    if (enter_state == 3 && int32_t(packet - enter_packet) >= 0)
+    {
+      enter_state = 4;
+      enter_whole = counter_whole;
+      enter_low = counter_low;
+      enter_used = estimate;
+      enter_count = 0;
+      enter_settled = false;
+    }
+    return estimate;
+  }
+
+  // hbf_view_clock 2: runs the client's clock over the frames of the latest packet the way its engine does (test
+  // 2026-12-06: 4470 of 4476 frames): a frame's clock is the frame before's plus the frame counter's step in that
+  // frame; after a frame that had a new packet the clock moves by the whole milliseconds it was past that packet's
+  // time (at most 7.5; cut at 7.5 it moves again in the frame after, by the same packet), more than 0.1 s off it takes
+  // that time. The packet a frame had: the acknowledged one for the last frame of the packet, for the earlier ones the
+  // packets sent `arrival` or more before them (until it is measured: the engine's latency + 1 ms). now_clock: sv.time
+  // when the packet of frames arrived. The clock starts when the client takes the first packet with the game after
+  // entering: its clock jumps to that packet's time (the spawn message set it more than 0.1 s back) after this loading
+  // frame, and keeps the counter's part of a millisecond from there. Otherwise it starts at the estimate, and its part
+  // of a millisecond is that of the estimate
   void simulate_client_clock(uint32_t ack, double view_ahead, double rtt, double now_clock)
   {
-    renders_valid = view_lag_valid && client_frame_count > 0;
+    renders_valid = client_frame_count > 0;
 
     if (!renders_valid)
-    {
-      clock_frame.valid = false;
       return;
-    }
 
     measure_arrival(ack, now_clock);
 
@@ -469,9 +593,7 @@ public:
 
     for (size_t i = 0; i < client_frame_count; i++)
     {
-      const double length = clamp<float>(client_frames[i], 0.0f, 1.0f);
-      const double estimate = frame_times[i] + view_ahead - view_lag;
-      uint32_t packet = clock_frame.valid ? clock_frame.packet : ack;
+      uint32_t packet = frame_packet ? frame_packet : ack;
 
       if (i + 1 == client_frame_count || int32_t(ack - packet) < 0)
       {
@@ -491,44 +613,71 @@ public:
           packet = seq;
         }
       }
+      const bool new_packet = packet != frame_packet;
+      frame_packet = packet;
+
+      const bool enters = enter_state == 3;
+      const double step = counter_step;
+
+      counter_estimates[i] = counter_frame(client_msec[i], packet);
+
+      // the counter in the frame before, as the clock takes it now (the frame that took the first packet with the game
+      // is placed again by the frames after it)
+      const double before = counter_last;
+      counter_step = enters && enter_state == 4 ? k_LoadingFrameMs : counter_estimates[i] - before;
+      counter_last = counter_estimates[i];
 
       // the clock runs on from the frame before: without it the frame's time is only the estimate
-      renders_valid = renders_valid && clock_frame.valid;
+      renders_valid = renders_valid && clock_running;
 
-      double time = estimate;
-      char event = clock_frame.valid ? 0 : 's';
+      double time = clock_base + before * 0.001;
+      char event = 0;
 
-      if (clock_frame.valid)
+      if (!clock_running && view_lag_valid)
       {
-        time = clock_frame.time + length - (clock_correct ? clock_correction : 0.0);
-
-        // lost track (frames missing): start again
-        if (fabs(time - estimate) > 0.05)
-        {
-          time = estimate;
-          event = 'l';
-        }
+        time = frame_times[i] + view_ahead - view_lag;
+        clock_base = time - before * 0.001;
+        clock_running = true;
+        event = 's';
       }
-      clock_correct = false;
-
+      const bool has_time = clock_running;
       const auto& sent = packet_clock_times[packet % k_MaxHistory];
 
-      if (clock_frame.valid && packet != clock_frame.packet && sent.first == packet)
+      if (enters && enter_state == 4)
+      {
+        const auto& entered = packet_clock_times[enter_packet % k_MaxHistory];
+
+        if (entered.first == enter_packet)
+        {
+          clock_base = entered.second + (k_LoadingFrameMs - enter_used) * 0.001;
+          clock_running = true;
+          event = 'g';
+        }
+        clock_clamped = false;
+      }
+      else if (has_time && sent.first == packet && (new_packet || clock_clamped))
       {
         const double delta = time - sent.second;
 
         if (fabs(delta) > 0.1)
         {
-          time = sent.second;
+          clock_base -= delta;
+          clock_clamped = false;
           event = 'j';
         }
         else
         {
-          clock_correction = clamp(trunc(delta * 1000.0), -7.5, 7.5) * 0.001;
-          clock_correct = fabs(clock_correction) < fabs(delta);
+          const double whole = trunc(delta * 1000.0);
+          clock_base -= clamp(whole, -7.5, 7.5) * 0.001;
+          clock_clamped = fabs(whole) > 7.5;
         }
       }
-      clock_frame = { time, packet, float(length), true, event };
+      else
+      {
+        clock_clamped = false;
+      }
+      renders_valid = renders_valid && has_time;
+      clock_frame = { time, packet, float(step * 0.001), has_time, event };
 
       // the picture this frame's command was aimed at: drawn in this frame, after the command
       renders[i] = clock_frame;
@@ -924,7 +1073,7 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   if (phf_gait_log->value)
     GaitLogClock(host_id, uint32_t(host_client->netchan.incoming_sequence),
-      uint32_t(host_client->netchan.incoming_acknowledged), phf_view_clock->value >= 2 && processor.clock_frame.valid);
+      uint32_t(host_client->netchan.incoming_acknowledged), phf_view_clock->value >= 2);
 
   // client rates for hbf_gait_log
   const double now = api->GetRealTime();
@@ -979,6 +1128,12 @@ void CvarValue2_PreHook(const edict_t* pEnt, int requestID, const char* cvarName
     // hbf_view_clock 2: the client draws players ex_interp behind its clock (the engine raises it to 1 / cl_updaterate)
     if (!strcmp(k_GaitLogCvars[cvar], "ex_interp") && atof(cvarValue) > 0)
       PlayerAnimProcessor[host_id].ex_interp = clamp<float>(float(atof(cvarValue)), 0.001f, 0.1f);
+
+    // hbf_view_clock 2: no frame of the client is shorter than 1 / (fps_max + 0.5) s, fps_max 20 at least with more
+    // than one player (Host_FilterTime). Up to 100 without fps_override, which is not asked: then its frames are longer
+    // and the frame counter goes by msec (long_frames)
+    if (!strcmp(k_GaitLogCvars[cvar], "fps_max") && atof(cvarValue) > 0)
+      PlayerAnimProcessor[host_id].game_frame_ms = 1000.0 / (std::max(atof(cvarValue), 20.0) + 0.5);
     RETURN_META(MRES_IGNORED);
   }
   auto found = cvar_requests.find(requestID);
@@ -1017,8 +1172,12 @@ void (PutInServer)(edict_t* pEntity)
   auto m_RequestId = MAKE_REQUESTID(PLID);
   PlayerAnimProcessor[host_id - 1] = {};
 
-  // hbf_gait_log: the spawn message tells the client the server's time (svc_time, SV_WriteSpawn right after this)
+  // hbf_view_clock 2: the spawn message (SV_WriteSpawn, right after this) tells the client the server's time and writes
+  // its client data (not to a proxy); the first packet with the game comes after it
   const auto spawned = api->GetClient(host_id - 1);
+
+  if (spawned && !spawned->fakeclient)
+    PlayerAnimProcessor[host_id - 1].enter_state = spawned->proxy ? 2 : 1;
 
   if (phf_gait_log->value && spawned && !spawned->fakeclient)
   {
@@ -1488,7 +1647,7 @@ void GaitLogClock(int host_id, uint32_t sequence, uint32_t ack, bool simulated)
   for (size_t i = 0; i < processor.client_frame_count; i++)
   {
     const auto& render = processor.renders[i];
-    const char event = simulated ? render.event : 0;
+    const char event = simulated && render.valid ? render.event : 0;
 
     if (processor.clock_trace_frames <= 0 && !event)
       continue;
@@ -1498,16 +1657,18 @@ void GaitLogClock(int host_id, uint32_t sequence, uint32_t ack, bool simulated)
 
     char clock[64] = "";
 
-    if (simulated)
+    if (simulated && render.valid)
     {
       snprintf(clock, sizeof(clock), " t %.6f pk %u%s", render.time, render.packet,
-        event == 's' ? " start" : event == 'l' ? " lost" : event == 'j' ? " jump" : "");
+        event == 's' ? " start" : event == 'g' ? " enter" : event == 'j' ? " jump" : "");
     }
 
+    // ph: the frame counter's part of a millisecond as the clock takes it (hbf_view_clock 2)
+    const double counter = processor.counter_estimates[i];
     char text[200];
     snprintf(text, sizeof(text), "[%.3f] ck %s %u-%u ack %u msec %u len %.4f ph %.3f%s\n", gpGlobals->time,
       GaitLogName(host_id), sequence, unsigned(processor.client_frame_count - 1 - i), ack, processor.client_msec[i],
-      processor.client_frames[i] * 1000.0, processor.frame_phase_ms, clock);
+      processor.client_frames[i] * 1000.0, counter - floor(counter), clock);
     GaitLogWrite(text, false);
   }
 }
@@ -1517,9 +1678,32 @@ void (UpdateClientDataPost)(const edict_t* ent, int sendweapons, clientdata_t* c
 {
   const int host_id = ent ? ENTINDEX(const_cast<edict_t*>(ent)) - 1 : -1;
 
-  if (phf_gait_log->value && host_id >= 0 && host_id < 32 && PlayerAnimProcessor[host_id].clock_trace_packets > 0)
+  if (host_id < 0 || host_id >= 32)
+    RETURN_META(MRES_IGNORED);
+
+  auto& processor = PlayerAnimProcessor[host_id];
+  const auto client = api->GetClient(host_id);
+
+  // hbf_view_clock 2: the time this packet tells the client (packet_clock_times). The spawn message writes the client
+  // data too, it is not a packet with the game
+  if (processor.enter_state == 1)
   {
-    const auto client = api->GetClient(host_id);
+    processor.enter_state = 2;
+  }
+  else if (client)
+  {
+    const uint32_t out = client->netchan.outgoing_sequence;
+    processor.packet_clock_times[out % AnimProcessor::k_MaxHistory] = { out, double(float(api->GetServerTime())) };
+
+    if (processor.enter_state == 2)
+    {
+      processor.enter_packet = out;
+      processor.enter_state = 3;
+    }
+  }
+
+  if (phf_gait_log->value && processor.clock_trace_packets > 0)
+  {
     PlayerAnimProcessor[host_id].clock_trace_packets--;
 
     char text[128];
