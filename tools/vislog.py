@@ -340,9 +340,36 @@ def cmd_drift(path):
     print(f'{path}: устойчивых изменений сдвига фазы {steps}')
 
 
+def cmd_stops(path):
+    """Остановки: клиент стоит 100 кадров подряд после движения. Ноги стоящего держатся до следующего движения;
+    разница ног сервера — в первом кадре с его данными после этого."""
+    frames = all_frames(path)
+    still, total, kinds, odd = 0, 0, [0, 0, 0], []
+    for at in range(1, len(frames)):
+        f, previous = frames[at], frames[at - 1]
+        if f['seq'] < previous['seq'] or max(abs(a - b) for a, b in zip(f['pos'], previous['pos'])) > 0.0005:
+            still = 0
+            continue
+        still += 1
+        if still != 100:
+            continue
+        server = next((g for g in frames[at:at + 20] if 'server' in g), None)
+        if not server:
+            continue
+        total += 1
+        d = server['server']['dlegs']
+        kind = 0 if abs(d) <= 1.5 else 1 if abs(d) < 60 else 2
+        kinds[kind] += 1
+        if kind:
+            odd.append(f"  {server['time']:9.3f} {server['seq']}: ноги {d:+.1f}, корпус {server['body']:.1f}")
+    print(f'{path}: остановок {total}, ноги совпали (до 1.5°) {kinds[0]}, разошлись меньше чем на 60° {kinds[1]}, '
+          f'по разные стороны корпуса {kinds[2]}')
+    print('\n'.join(odd))
+
+
 if __name__ == '__main__':
     commands = {'summary': cmd_summary, 'interp': cmd_interp, 'clock': cmd_clock, 'phase': cmd_phase, 'cmds': cmd_cmds,
-                'hb': cmd_hb, 'pose': cmd_pose, 'gait': cmd_gait, 'drift': cmd_drift}
+                'hb': cmd_hb, 'pose': cmd_pose, 'gait': cmd_gait, 'drift': cmd_drift, 'stops': cmd_stops}
     if len(sys.argv) < 3 or sys.argv[1] not in commands:
         print(__doc__)
         sys.exit(1)
