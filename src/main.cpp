@@ -27,6 +27,8 @@ cvar_t hf_gait_log = { "hbf_gait_log", "0", FCVAR_SERVER | FCVAR_PROTECTED, 0.0f
 cvar_t* phf_gait_log;
 cvar_t hf_respawn_restart = { "hbf_respawn_restart", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
 cvar_t* phf_respawn_restart;
+cvar_t hf_gait_tie = { "hbf_gait_tie", "1", FCVAR_SERVER | FCVAR_PROTECTED, 1.0f, NULL };
+cvar_t* phf_gait_tie;
 char g_GaitLogPath[MAX_PATH];
 FILE* g_GaitLogFile = nullptr;
 cvar_t* phf_hitbox_fix;
@@ -64,6 +66,7 @@ player_anim_params_s player_params[MAX_CLIENTS]{};
 
 
 void InterpolateAngles(vec3_t start, vec3_t end, vec3_t& output, float frac);
+float NormalizeYaw(float yaw);
 float BitAngle(float fAngle, int numbits)
 {
   if (numbits >= 32) {
@@ -340,7 +343,50 @@ public:
   int clock_trace_packets = 0;
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
-  void add_history(int id, uint32_t out_seq, int delta_sequence, entity_state_t* state, bool sent)
+  // hbf_gait_tie: per player, the turn added to the yaw this viewer gets, and the yaw (as sent) it was found for
+  float tie_turn[32]{};
+  float tie_turn_yaw[32]{};
+  static inline constexpr float k_TieMargin = 2.0f;
+
+  // hbf_gait_tie: the client turns a moving player's legs around when its yaw is more than 120 degrees off the step it
+  // draws (StudioEstimateGait), and the module repeats that from the same entries. Right on 120 the float rounding of
+  // the client's positions decides it (up to ~0.6 degrees on the shortest step it counts as walking, 5 u/s at 144 fps),
+  // and the module can't repeat that rounding: a bot frozen at +-105 and pushed by shots ends the push in diagonal
+  // steps of the 1/32 position grid, 120.004 degrees off (test 2026-12-08: every stop with the legs on the other side
+  // of the body and every gait desync began there). From the entry whose step comes within 2 degrees of 120, the yaw
+  // this viewer gets is turned to 2 degrees past 120 on the side it is on, until the player turns; the module draws
+  // and hits with the yaw it sent. Returns the yaw to send
+  float tie_free_yaw(int id, float yaw, const Vector& origin, bool new_entry)
+  {
+    const float sent = BitAngle(yaw, 16);
+
+    if (sent != tie_turn_yaw[id])
+      tie_turn[id] = 0;
+
+    tie_turn_yaw[id] = sent;
+
+    if (new_entry && last_sent[id] && entry_count[id])
+    {
+      const auto& last = entries[id][(entry_count[id] - 1) % k_MaxHistory];
+      const float dx = origin.x - last.origin.x;
+      const float dy = origin.y - last.origin.y;
+
+      if (dx || dy)
+      {
+        const float step = float(atan2(dy, dx) * (180 / M_PI));
+
+        if (fabs(fabs(NormalizeYaw(sent + tie_turn[id] - step)) - 120.0f) < k_TieMargin)
+        {
+          const float twist = NormalizeYaw(sent - step);
+          const float off = fabs(twist) - 120.0f;
+          tie_turn[id] = fabs(off) < k_TieMargin ? copysign(120.0f + copysign(k_TieMargin, off), twist) - twist : 0.0f;
+        }
+      }
+    }
+    return yaw + tie_turn[id];
+  }
+
+  void add_history(int id, uint32_t out_seq, int delta_sequence, entity_state_t* state, bool sent, bool tie)
   {
     // a player the packet does not carry (out of PVS, EF_NODRAW): its state holds leftovers of another entity
     if (!sent)
@@ -355,7 +401,6 @@ public:
     params.frame = uint32_t(state->frame);
 
     params.angles.x = BitAngle(state->angles.x, 16);
-    params.angles.y = BitAngle(state->angles.y, 16);
     params.angles.z = BitAngle(state->angles.z, 16);
 
     params.origin.x = int(state->origin.x * 32) / 32.f;
@@ -398,8 +443,16 @@ public:
 
     // the client starts a player that reappears in the packets from this state, without interpolation
     params.nointerp = (state->effects & EF_NOINTERP) || !last_sent[id];
+    const bool new_entry = !last_sent[id] || params.anim_cs != last_anim_cs[id];
 
-    if (!last_sent[id] || params.anim_cs != last_anim_cs[id])
+    if (tie)
+      state->angles.y = tie_free_yaw(id, state->angles.y, params.origin, new_entry);
+    else
+      tie_turn[id] = 0;
+
+    params.angles.y = BitAngle(state->angles.y, 16);
+
+    if (new_entry)
     {
       auto& entry = entries[id][entry_count[id]++ % k_MaxHistory];
       // the client keeps the entry time as a float (DT_TIMEWINDOW_8): past 256 s on the map it is up to 15 us off the
@@ -2482,9 +2535,20 @@ int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict
 
   // the engine sends the player only if AddToFullPack returned 1
   const int sent = META_RESULT_STATUS >= MRES_OVERRIDE ? META_RESULT_OVERRIDE_RET(int) : META_RESULT_ORIG_RET(int);
-  const bool hidden = PlayerAnimProcessor[host_id].respawn_hidden_from[id] != 0;
-  PlayerAnimProcessor[host_id].add_history(id, _host_client->netchan.outgoing_sequence, _host_client->delta_sequence, state,
-    sent != 0 && !hidden);
+  auto& processor = PlayerAnimProcessor[host_id];
+  const bool hidden = processor.respawn_hidden_from[id] != 0;
+  const float tie_turn = processor.tie_turn[id];
+  processor.add_history(id, _host_client->netchan.outgoing_sequence, _host_client->delta_sequence, state,
+    sent != 0 && !hidden, phf_hitbox_fix->value && phf_gait_tie->value);
+
+  // hbf_gait_log: the yaw this viewer gets is turned off 120 degrees to the step, or no longer
+  if (phf_gait_log->value && processor.tie_turn[id] != tie_turn)
+  {
+    char text[160];
+    snprintf(text, sizeof(text), "[%.3f] %s>%s tie turn %+.2f -> %+.2f, yaw %.2f\n", gpGlobals->time, GaitLogName(host_id),
+      GaitLogName(id), tie_turn, processor.tie_turn[id], processor.tie_turn_yaw[id]);
+    GaitLogWrite(text, false);
+  }
 
   RETURN_META_VALUE(MRES_IGNORED, 0);
 }
@@ -2842,6 +2906,7 @@ bool OnMetaAttach()
   CVAR_REGISTER(&hf_view_clock);
   CVAR_REGISTER(&hf_gait_log);
   CVAR_REGISTER(&hf_respawn_restart);
+  CVAR_REGISTER(&hf_gait_tie);
 
   phf_hitbox_fix = CVAR_GET_POINTER(hf_hitbox_fix.name);
   phf_debug = CVAR_GET_POINTER(hf_debug.name);
@@ -2852,6 +2917,7 @@ bool OnMetaAttach()
   phf_view_clock = CVAR_GET_POINTER(hf_view_clock.name);
   phf_gait_log = CVAR_GET_POINTER(hf_gait_log.name);
   phf_respawn_restart = CVAR_GET_POINTER(hf_respawn_restart.name);
+  phf_gait_tie = CVAR_GET_POINTER(hf_gait_tie.name);
 
   // client frame durations come from rehlds only, plain hlds keeps the old gait timing
   if (g_RehldsHookchains)
