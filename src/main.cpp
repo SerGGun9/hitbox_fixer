@@ -260,6 +260,7 @@ public:
     double time; // cl.time
     uint32_t packet; // newest packet the client had
     float length; // seconds, the frame's clock step (cl.time - cl.oldtime)
+    float likely_length; // seconds, the most likely length of that frame on its own (likely_frame_ms)
     bool valid;
     char event; // hbf_gait_log: 's' the clock started from the estimate, 'g' the client takes the first packet with
                 // the game, 'j' it takes the packet's time (more than 0.1 s off it); both from the next frame on
@@ -508,6 +509,17 @@ public:
     return game_frame_ms > 0 && long_frames < 0.1f ? game_frame_ms : 0.0;
   }
 
+  // the most likely length of the frame the counter moved by `step` in: the bound moves by the shortest frame, and when
+  // msec puts the counter further on, by all that the frames since were longer at once (less than a millisecond), while
+  // most frames are the shortest (test 2026-12-06: 68% within 0.002 ms). So a step under the shortest frame plus a
+  // millisecond is taken as the shortest frame, for the client's thresholds: by the step, the legs of a player slowing
+  // through 5 u/s stopped a frame early in 2 stops of 151 (replay of the test's frames: error 0.020 ms -> 0.014)
+  double likely_frame_ms(double step) const
+  {
+    const double shortest = counter_limit();
+    return shortest > 0 && step < shortest + 1.0 ? shortest : step;
+  }
+
   static double counter_bias(double limit)
   {
     if (limit <= 0)
@@ -715,7 +727,7 @@ public:
         clock_clamped = false;
       }
       renders_valid = renders_valid && has_time;
-      clock_frame = { time, packet, float(step * 0.001), has_time, event };
+      clock_frame = { time, packet, float(step * 0.001), float(likely_frame_ms(step) * 0.001), has_time, event };
 
       // the picture this frame's command was aimed at: drawn in this frame, after the command
       renders[i] = clock_frame;
@@ -1038,6 +1050,7 @@ AnimProcessor PlayerAnimProcessor[32];
 struct gait_frames_s
 {
   const float* frames;
+  const float* likely; // hbf_view_clock 2: the most likely length of each frame, for the client's thresholds (null: frames)
   size_t count;
   float prev_yaw;
   bool has_prev_yaw;
@@ -1350,6 +1363,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
     float frame_yaws[AnimProcessor::k_MaxClientFrames];
     int frame_sequences[AnimProcessor::k_MaxClientFrames];
     float frame_lengths[AnimProcessor::k_MaxClientFrames];
+    float frame_likely[AnimProcessor::k_MaxClientFrames];
     bool frame_view = false;
 
     if (client_clock)
@@ -1357,7 +1371,10 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
       frame_view = true;
 
       for (size_t k = 0; k < processor.client_frame_count; k++)
+      {
         frame_lengths[k] = processor.renders[k].length;
+        frame_likely[k] = processor.renders[k].likely_length;
+      }
 
       for (size_t k = processor.client_frame_count; k-- > 0 && frame_view;)
       {
@@ -1428,6 +1445,7 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         gait.prev_yaw = processor.gait_prev_yaw[client_id];
         gait.has_prev_yaw = processor.gait_prev_yaw_valid[client_id] && processor.gait_packet[client_id] + 1 == processor.client_frames_packet;
         gait.frames = client_clock ? frame_lengths : processor.client_frames;
+        gait.likely = client_clock ? frame_likely : nullptr;
         gait.count = processor.client_frame_count;
 
         if (frame_view)
@@ -1456,15 +1474,16 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
 }
 
 
-// one gait estimation step: the client renderer runs it once per frame, returns the movement of the step
-float GaitStep(player_anim_params_s& params, const Vector& origin, float yaw, float dt)
+// one gait estimation step: the client renderer runs it once per frame, returns the movement of the step.
+// threshold_dt: the frame's length for the 5 u/s threshold, its most likely one when only that is known
+float GaitStep(player_anim_params_s& params, const Vector& origin, float yaw, float dt, float threshold_dt)
 {
   Vector est_velocity = origin - params.m_prevgaitorigin;
   params.m_prevgaitorigin = origin;
 
   float movement = est_velocity.Length();
 
-  if (dt <= 0 || movement / dt < 5)
+  if (dt <= 0 || movement / threshold_dt < 5)
   {
     movement = 0;
 
@@ -1964,7 +1983,7 @@ void StudioEstimateGaitClientFrames(player_anim_params_s& params, const gait_fra
     if (dt >= 0.25f)
       stats.long_frames++;
 
-    movement = GaitStep(params, point, yaw, dt);
+    movement = GaitStep(params, point, yaw, dt, gait.likely ? clamp<float>(gait.likely[i], 0.0f, 1.0f) : dt);
 
     if (movement)
       stats.walking_frames++;
@@ -2003,7 +2022,7 @@ void StudioEstimateGait(player_anim_params_s& params)
     params.m_flGaitMovement = 0;
     return;
   }
-  params.m_flGaitMovement = GaitStep(params, params.origin, params.angles[1], dt);
+  params.m_flGaitMovement = GaitStep(params, params.origin, params.angles[1], dt, dt);
 }
 
 void StudioPlayerBlend(int* pBlend, float* pPitch)
