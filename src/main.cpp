@@ -272,6 +272,10 @@ public:
   bool clock_clamped = false; // the latest correction was cut at 7.5 ms: the client corrects again in the next frame
   uint32_t frame_packet = 0; // the newest packet the client had in its latest frame (0: no frame yet)
   bool renders_valid = false; // every frame of the latest packet has its picture
+  // hbf_view_clock 2: the first frames of the latest packet, up to the one that takes the first packet with the game: the
+  // client draws no players in them (test 2026-12-07, retry with a standing bot in that packet: no picture of that frame
+  // in hbf_vis.log, the legs' phase in the next one is one frame's step, the module's was two)
+  size_t undrawn_frames = 0;
 
   // hbf_view_clock 2: the client's frame counter, the sum of its frame lengths (ms). msec of a frame is the whole
   // milliseconds the counter crossed in it, and the client's frame limiter (Host_FilterTime) makes no frame shorter
@@ -704,6 +708,7 @@ public:
           event = 'g';
         }
         clock_clamped = false;
+        undrawn_frames = i + 1;
       }
       else if (has_time && sent.first == packet && (new_packet || clock_clamped))
       {
@@ -1082,6 +1087,7 @@ void RecordClientFrames(int host_id, usercmd_t* cmds, int dropped, int numbackup
 
   auto& processor = PlayerAnimProcessor[host_id];
   processor.client_frame_count = 0;
+  processor.undrawn_frames = 0;
 
   auto add = [&processor](unsigned char msec)
   {
@@ -1444,15 +1450,17 @@ void (PlayerPreThinkPre)(edict_t* pEntity)
         // the yaw is turned smoothly across the frames only if the previous packet showed this player too
         gait.prev_yaw = processor.gait_prev_yaw[client_id];
         gait.has_prev_yaw = processor.gait_prev_yaw_valid[client_id] && processor.gait_packet[client_id] + 1 == processor.client_frames_packet;
-        gait.frames = client_clock ? frame_lengths : processor.client_frames;
-        gait.likely = client_clock ? frame_likely : nullptr;
-        gait.count = processor.client_frame_count;
+        // the client draws no players before it has the game: their legs start in the frame after
+        const size_t first = std::min(processor.undrawn_frames, processor.client_frame_count);
+        gait.frames = (client_clock ? frame_lengths : processor.client_frames) + first;
+        gait.likely = client_clock ? frame_likely + first : nullptr;
+        gait.count = processor.client_frame_count - first;
 
         if (frame_view)
         {
-          gait.points = frame_points;
-          gait.yaws = frame_yaws;
-          gait.sequences = frame_sequences;
+          gait.points = frame_points + first;
+          gait.yaws = frame_yaws + first;
+          gait.sequences = frame_sequences + first;
         }
         processor.gait_packet[client_id] = processor.client_frames_packet;
       }
