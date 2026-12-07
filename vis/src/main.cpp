@@ -81,7 +81,8 @@ struct extra_player_info
 
 // hbf_vis_log: what the client drew for a player on each frame and what the server computed for the same frame
 // (its data comes back with the acknowledgement of that frame's command). hbf_vis.log gets the offset of the
-// server's clock every 10 s and every frame around a spawn, a mismatch and a mark (hbf_mark_hitb, hbf_mark_anim);
+// server's clock every 10 s and every frame around a spawn, a mismatch and a mark (hbf_mark_hitb, hbf_mark_desync,
+// hbf_mark_sync);
 // hbf_vis_log 2: every frame, and one line per event
 
 // the upper body: the main sequence, its frame, the blend out of the previous sequence (0.2 s), the pitch blend and
@@ -630,8 +631,9 @@ void VisCompare(int player, const player_anim_params_s& server, int version)
 	}
 }
 
-// hbf_mark_hitb / hbf_mark_anim: the frames before the key, labelled with what looked wrong (hitboxes or animation),
-// and hbf_mark with the same label to the server for hbf_gait.log
+// hbf_mark_hitb / hbf_mark_desync / hbf_mark_sync: the frames before the key, labelled with what the user saw (the
+// hitboxes apart, the animations went apart, they came back together), and hbf_mark with the same label to the server
+// for hbf_gait.log
 void VisMark(const char* label)
 {
 	char reason[48];
@@ -656,9 +658,14 @@ void VisMarkHitboxes()
 	VisMark("hitb");
 }
 
-void VisMarkAnimation()
+void VisMarkDesync()
 {
-	VisMark("anim");
+	VisMark("desync");
+}
+
+void VisMarkSync()
+{
+	VisMark("sync");
 }
 
 void DrawString(int x, int y, float r, float g, float b, float a, DWORD alignment, const char* msg, ...)
@@ -1306,7 +1313,8 @@ void init_patchers()
 	oEngine.pfnRegisterVariable("hbf_debug_vis", "1.0", 0);
 	hbf_vis_log = oEngine.pfnRegisterVariable("hbf_vis_log", "1", 0);
 	oEngine.pfnAddCommand("hbf_mark_hitb", VisMarkHitboxes);
-	oEngine.pfnAddCommand("hbf_mark_anim", VisMarkAnimation);
+	oEngine.pfnAddCommand("hbf_mark_desync", VisMarkDesync);
+	oEngine.pfnAddCommand("hbf_mark_sync", VisMarkSync);
 	size_t renderfinal_index;
 	if (g_pStudio->IsHardware())
 		renderfinal_index = 21;

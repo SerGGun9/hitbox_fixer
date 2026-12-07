@@ -330,7 +330,7 @@ public:
   double next_snapshot[32]{};
   bool gait_was_moving[32]{};
   bool gait_mark[32]{}; // per player: hbf_mark was pressed, log its next update
-  char gait_mark_label[16]{}; // hbf_mark's argument: hitb or anim from hitbox_vis (what looked wrong), may be empty
+  char gait_mark_label[16]{}; // hbf_mark's argument: hitb, desync or sync from hitbox_vis (what the user saw), may be empty
   gait_log_run_s gait_run[32]{}; // per player: merged updates not written yet
   char viewer_line[256]{}; // the viewer's rates as last written
   // hbf_gait_log: client frames and packets still to write after the host entered the server or drew a frame of
@@ -1907,7 +1907,8 @@ void GaitLogUpdate(const player_anim_params_s& params, const gait_frames_s& gait
 }
 
 // hbf_mark [label] (client console command, with hbf_gait_log on): marks the moment the viewer sees a wrong hitbox,
-// the next update of every player he sees is logged with MARK. hitbox_vis sends it with the label hitb or anim
+// the next update of every player he sees is logged with MARK. hitbox_vis sends it with the label hitb, desync or
+// sync
 void ClientCommandPre(edict_t* pEntity)
 {
   if (!phf_gait_log->value || strcmp(CMD_ARGV(0), "hbf_mark"))
