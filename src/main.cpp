@@ -343,19 +343,27 @@ public:
   int clock_trace_packets = 0;
   uint32_t debug_packet = 0; // hbf_debug: outgoing sequence of the packet that carries the latest debug data
   int debug_bytes = 0; // hbf_debug: size of that data, taken off the rate once the packet is sent
-  // hbf_gait_tie: per player, the turn added to the yaw this viewer gets, and the yaw (as sent) it was found for
+  // hbf_gait_tie: per player, the turn added to the yaw this viewer gets, and the yaw (as sent) it was found for;
+  // for hbf_gait_log, the step and the way that set it
   float tie_turn[32]{};
   float tie_turn_yaw[32]{};
+  float tie_step[32]{};
+  float tie_way[32]{};
+  static inline constexpr float k_TieWindow = 0.5f;
   static inline constexpr float k_TieMargin = 2.0f;
+  static inline constexpr uint32_t k_TieWay = 4;
 
   // hbf_gait_tie: the client turns a moving player's legs around when its yaw is more than 120 degrees off the step it
   // draws (StudioEstimateGait), and the module repeats that from the same entries. Right on 120 the float rounding of
   // the client's positions decides it (up to ~0.6 degrees on the shortest step it counts as walking, 5 u/s at 144 fps),
   // and the module can't repeat that rounding: a bot frozen at +-105 and pushed by shots ends the push in diagonal
   // steps of the 1/32 position grid, 120.004 degrees off (test 2026-12-08: every stop with the legs on the other side
-  // of the body and every gait desync began there). From the entry whose step comes within 2 degrees of 120, the yaw
-  // this viewer gets is turned to 2 degrees past 120 on the side it is on, until the player turns; the module draws
-  // and hits with the yaw it sent. Returns the yaw to send
+  // of the body and every gait desync began there). From the entry whose step comes within 0.5 degrees of 120, the yaw
+  // this viewer gets is turned until that step is 2 degrees off 120, until the player turns; the module draws and hits
+  // with the yaw it sent. The side: where the way it moves over the last entries lies, so that the frames between this
+  // step and the ones around it (a push ends in alternating steps of the grid around its way) stay off 120 too. Taken
+  // from this step alone, and with a 2 degree window, the turn changed sides within a push (2.0.4.15: 234 times in a
+  // test). Returns the yaw to send
   float tie_free_yaw(int id, float yaw, const Vector& origin, bool new_entry)
   {
     const float sent = BitAngle(yaw, 16);
@@ -367,19 +375,27 @@ public:
 
     if (new_entry && last_sent[id] && entry_count[id])
     {
-      const auto& last = entries[id][(entry_count[id] - 1) % k_MaxHistory];
-      const float dx = origin.x - last.origin.x;
-      const float dy = origin.y - last.origin.y;
+      const auto* from = &entries[id][(entry_count[id] - 1) % k_MaxHistory];
+      const float dx = origin.x - from->origin.x;
+      const float dy = origin.y - from->origin.y;
 
       if (dx || dy)
       {
         const float step = float(atan2(dy, dx) * (180 / M_PI));
 
-        if (fabs(fabs(NormalizeYaw(sent + tie_turn[id] - step)) - 120.0f) < k_TieMargin)
+        if (fabs(fabs(NormalizeYaw(sent + tie_turn[id] - step)) - 120.0f) < k_TieWindow)
         {
+          for (uint32_t back = 2; back <= k_TieWay && back <= entry_count[id] && !from->restart; back++)
+            from = &entries[id][(entry_count[id] - back) % k_MaxHistory];
+
+          const float wx = origin.x - from->origin.x;
+          const float wy = origin.y - from->origin.y;
+          const float way = wx || wy ? float(atan2(wy, wx) * (180 / M_PI)) : step;
           const float twist = NormalizeYaw(sent - step);
-          const float off = fabs(twist) - 120.0f;
-          tie_turn[id] = fabs(off) < k_TieMargin ? copysign(120.0f + copysign(k_TieMargin, off), twist) - twist : 0.0f;
+          const float side = fabs(NormalizeYaw(sent - way)) - 120.0f;
+          tie_turn[id] = copysign(120.0f + copysign(k_TieMargin, side), twist) - twist;
+          tie_step[id] = step;
+          tie_way[id] = way;
         }
       }
     }
@@ -2544,9 +2560,10 @@ int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict
   // hbf_gait_log: the yaw this viewer gets is turned off 120 degrees to the step, or no longer
   if (phf_gait_log->value && processor.tie_turn[id] != tie_turn)
   {
-    char text[160];
-    snprintf(text, sizeof(text), "[%.3f] %s>%s tie turn %+.2f -> %+.2f, yaw %.2f\n", gpGlobals->time, GaitLogName(host_id),
-      GaitLogName(id), tie_turn, processor.tie_turn[id], processor.tie_turn_yaw[id]);
+    char text[192];
+    snprintf(text, sizeof(text), "[%.3f] %s>%s tie turn %+.2f -> %+.2f, yaw %.2f step %.2f way %.2f\n", gpGlobals->time,
+      GaitLogName(host_id), GaitLogName(id), tie_turn, processor.tie_turn[id], processor.tie_turn_yaw[id], processor.tie_step[id],
+      processor.tie_way[id]);
     GaitLogWrite(text, false);
   }
 
