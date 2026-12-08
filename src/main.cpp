@@ -243,11 +243,15 @@ public:
   bool view_lag_valid = false;
   // hbf_view_clock 2, cl_cmdrate below fps: which frame of a command got a packet. The client reads packets at the
   // start of a frame, so a frame drawn at least `arrival` after a packet was sent (server clock; the frame's time is
-  // counted back from when its command arrived) had it. The last frame of every command shows where that is: it had
-  // the packet the command acknowledges and not the one after it. arrival is the middle of the bounds these give,
-  // each let go by k_ArrivalRelax per command so that one late packet is forgotten. (The engine's latency, used
-  // before, is the time to the acknowledgement minus the update interval and holds the client's wait for its next
-  // command: at cl_cmdrate 72 the clock went 3-8 ms ahead in 2 commands of 3)
+  // counted back from when its command arrived) had it. The last frame of every command shows where that is: it had the
+  // packet the command acknowledges and not the one after it. arrival is the middle of the bounds these give, each let
+  // go by k_ArrivalRelax per command so that one late packet is forgotten. (The engine's latency, used before, is the
+  // time to the acknowledgement minus the update interval and holds the client's wait for its next command: at
+  // cl_cmdrate 72 the clock went 3-8 ms ahead in 2 commands of 3). Not measured while the client loads: its frames
+  // there are 32 ms and longer, and their bounds kept arrival at 45-49 ms into the game, so the first frame of the
+  // first command of two after entering got the packet of the entering frame (tests 2026-12-07 and 08: every such
+  // entry, 4; the clock 0.41 ms off for one of them). With only the upper bound measured, arrival is that bound (in the
+  // replay of those commands 3 of the 4 frames then get the client's packet)
   static inline constexpr double k_ArrivalRelax = 0.00002;
   double arrival_low = 0; // the longest time after sending at which a last frame did not have the packet yet
   double arrival_high = 0; // the shortest time after sending at which a last frame had its newest packet
@@ -697,7 +701,8 @@ public:
   // frame; after a frame that had a new packet the clock moves by the whole milliseconds it was past that packet's
   // time (at most 7.5; cut at 7.5 it moves again in the frame after, by the same packet), more than 0.1 s off it takes
   // that time. The packet a frame had: the acknowledged one for the last frame of the packet, for the earlier ones the
-  // packets sent `arrival` or more before them (until it is measured: the engine's latency + 1 ms). now_clock: sv.time
+  // packets sent `arrival` or more before them (until it is measured: its upper bound, before that the engine's latency
+  // + 1 ms). now_clock: sv.time
   // when the packet of frames arrived. The clock starts when the client takes the first packet with the game after
   // entering: its clock jumps to that packet's time (the spawn message set it more than 0.1 s back) plus the length of
   // this frame, and keeps the counter's part of a millisecond from there. Otherwise it starts at the estimate, and its
@@ -709,9 +714,11 @@ public:
     if (!renders_valid)
       return;
 
-    measure_arrival(ack, now_clock);
+    if (enter_state == 0 || enter_state == 4)
+      measure_arrival(ack, now_clock);
 
-    const double arrival = arrival_low_valid && arrival_high_valid ? (arrival_low + arrival_high) * 0.5 : rtt + 0.001;
+    const double arrival = arrival_low_valid && arrival_high_valid ? (arrival_low + arrival_high) * 0.5
+      : arrival_high_valid ? arrival_high : rtt + 0.001;
     const double last_frame_time = frame_times[client_frame_count - 1];
 
     for (size_t i = 0; i < client_frame_count; i++)
