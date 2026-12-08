@@ -277,6 +277,7 @@ public:
   bool clock_running = false; // the clock goes on into the next frame
   double clock_base = 0; // the client's clock in a frame minus its frame counter (below) in the frame before, seconds
   bool clock_clamped = false; // the latest correction was cut at 7.5 ms: the client corrects again in the next frame
+  double clock_rest = 0; // what that correction left of its difference, seconds
   uint32_t frame_packet = 0; // the newest packet the client had in its latest frame (0: no frame yet)
   bool renders_valid = false; // every frame of the latest packet has its picture
   // hbf_view_clock 2: the first frames of the latest packet, up to the one that takes the first packet with the game: the
@@ -699,7 +700,10 @@ public:
   // hbf_view_clock 2: runs the client's clock over the frames of the latest packet the way its engine does (test
   // 2026-12-06: 4470 of 4476 frames): a frame's clock is the frame before's plus the frame counter's step in that
   // frame; after a frame that had a new packet the clock moves by the whole milliseconds it was past that packet's
-  // time (at most 7.5; cut at 7.5 it moves again in the frame after, by the same packet), more than 0.1 s off it takes
+  // time (at most 7.5; cut at 7.5 it moves again in the frame after by the whole milliseconds of the rest of that
+  // difference, unless that frame has a new packet: tests 2026-12-06 to 08, the client's clock in all 17 entries;
+  // computed again from the frame's clock, which has gone on by a frame, it was 0.5 ms off from the third frame after
+  // entering in 5 of them and after a freeze in one), more than 0.1 s off it takes
   // that time. The packet a frame had: the acknowledged one for the last frame of the packet, for the earlier ones the
   // packets sent `arrival` or more before them (until it is measured: its upper bound, before that the engine's latency
   // + 1 ms). now_clock: sv.time
@@ -788,7 +792,7 @@ public:
       }
       else if (has_time && sent.first == packet && (new_packet || clock_clamped))
       {
-        const double delta = time - sent.second;
+        const double delta = new_packet ? time - sent.second : clock_rest;
 
         if (fabs(delta) > 0.1)
         {
@@ -799,8 +803,10 @@ public:
         else
         {
           const double whole = trunc(delta * 1000.0);
-          clock_base -= clamp(whole, -7.5, 7.5) * 0.001;
+          const double moved = clamp(whole, -7.5, 7.5) * 0.001;
+          clock_base -= moved;
           clock_clamped = fabs(whole) > 7.5;
+          clock_rest = delta - moved;
         }
       }
       else
